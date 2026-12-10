@@ -129,6 +129,8 @@ Reloc provides 4 native iOS **Apple Shortcuts (App Intents)**, all supporting an
 | **Start Location at Coordinates** | Pass custom latitude/longitude (WGS-84 or GCJ-02) and altitude directly to start virtual GPS — ideal for NFC tags and automations |
 | **Stop Virtual Location** | Disconnect the virtual accessory channel → optionally launch the PiP restore countdown and open Location Services to clear residual cache and return quickly to real GPS |
 
+> For security, start, route, favorite, stop, and refresh commands sent through the `reloc://` URL scheme require confirmation inside Reloc before they run. Native App Intents shortcuts are unaffected.
+>
 > Setting Reloc's Location permission to **Always** in iOS Settings is recommended for best long-term background stability when switching apps or locking the screen.
 
 ---

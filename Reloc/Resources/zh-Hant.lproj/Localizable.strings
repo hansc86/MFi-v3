@@ -16,6 +16,19 @@
 "common.restore" = "恢復";
 "common.enable" = "前往開啟";
 
+/* External URL Confirmation */
+"url.confirm.title" = "確認外部請求";
+"url.confirm.execute" = "執行";
+"url.confirm.expired" = "這個外部請求已過期，未執行。";
+"url.confirm.stop" = "外部連結請求停止虛擬定位。";
+"url.confirm.stop_refresh" = "外部連結請求停止虛擬定位，並開啟定位服務設定進行重新整理。";
+"url.confirm.refresh" = "外部連結請求重新整理定位，並開啟定位服務設定。";
+"url.confirm.start" = "外部連結請求在 %@, %@（%@）啟動虛擬定位。";
+"url.confirm.start_named" = "外部連結請求在「%@」（%@, %@，%@）啟動虛擬定位。";
+"url.confirm.route" = "外部連結請求啟動收藏路線「%@」。";
+"url.confirm.favorite" = "外部連結請求啟動收藏地點「%@」（%@, %@）。";
+"url.confirm.then_refresh" = "隨後將開啟定位服務設定進行重新整理。";
+
 /* 外觀、地圖來源與樣式 */
 "appearance.system" = "跟隨系統";
 "appearance.light" = "淺色";

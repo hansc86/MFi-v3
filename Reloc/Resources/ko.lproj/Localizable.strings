@@ -16,6 +16,19 @@
 "common.restore" = "복원";
 "common.enable" = "설정 열기";
 
+/* External URL Confirmation */
+"url.confirm.title" = "외부 요청 확인";
+"url.confirm.execute" = "실행";
+"url.confirm.expired" = "이 외부 요청은 만료되어 실행되지 않았습니다.";
+"url.confirm.stop" = "외부 링크가 가상 위치를 중지하려고 합니다.";
+"url.confirm.stop_refresh" = "외부 링크가 가상 위치를 중지하고 위치 서비스 설정을 열어 새로 고치려고 합니다.";
+"url.confirm.refresh" = "외부 링크가 위치를 새로 고치고 위치 서비스 설정을 열려고 합니다.";
+"url.confirm.start" = "외부 링크가 %@, %@(%@)에서 가상 위치를 시작하려고 합니다.";
+"url.confirm.start_named" = "외부 링크가 “%@”(%@, %@, %@)에서 가상 위치를 시작하려고 합니다.";
+"url.confirm.route" = "외부 링크가 저장된 경로 “%@”를 시작하려고 합니다.";
+"url.confirm.favorite" = "외부 링크가 저장된 장소 “%@”(%@, %@)를 시작하려고 합니다.";
+"url.confirm.then_refresh" = "이후 새로 고침을 위해 위치 서비스 설정을 엽니다.";
+
 /* 화면 테마, 지도 소스 및 스타일 */
 "appearance.system" = "시스템 설정 따름";
 "appearance.light" = "라이트";

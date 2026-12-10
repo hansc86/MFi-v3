@@ -26,6 +26,37 @@ public enum LongJumpPrompt: String, Identifiable, Equatable, Sendable {
     public var id: String { rawValue }
 }
 
+/// A state-changing command received through the unauthenticated `reloc://` URL scheme.
+/// It is held here until the user explicitly confirms it in Reloc. Native App Intents do
+/// not use this path and therefore keep their existing behavior.
+public struct PendingExternalURLCommand: Identifiable, Equatable, Sendable {
+    public enum Action: Equatable, Sendable {
+        case stop(refresh: Bool)
+        case refresh
+        case start(
+            latitude: Double,
+            longitude: Double,
+            altitude: Double?,
+            name: String?,
+            isGCJ02: Bool,
+            autoRefresh: Bool
+        )
+        case route(id: UUID, speedOverrideMps: Double?, autoRefresh: Bool)
+        case favorite(id: UUID, autoRefresh: Bool)
+    }
+
+    public let id = UUID()
+    public let action: Action
+    public let summary: String
+    public let receivedAt: Date
+
+    public init(action: Action, summary: String, receivedAt: Date = Date()) {
+        self.action = action
+        self.summary = summary
+        self.receivedAt = receivedAt
+    }
+}
+
 @MainActor
 public final class RelocViewModel: ObservableObject {
     public static let shared = RelocViewModel()
@@ -280,6 +311,7 @@ public final class RelocViewModel: ObservableObject {
     @Published public private(set) var isLocationReducedAccuracy = false
     @Published public var events: [ProtocolEvent] = []
     @Published public var alertMessage: String?
+    @Published public private(set) var pendingExternalURLCommand: PendingExternalURLCommand?
 
     private var mfiSigner: RLMFiSigner?
     private var pendingMFiCertificate: Data?
@@ -3613,6 +3645,10 @@ public final class RelocViewModel: ObservableObject {
     /// - `reloc://favorite?id=...&name=...&refresh=0|1`
     /// - `reloc://stop?refresh=0|1`
     /// - `reloc://refresh`
+    ///
+    /// A custom URL scheme cannot authenticate its caller, so state-changing `reloc://`
+    /// commands are only staged here. They run after the user confirms the exact action
+    /// in Reloc. Native App Intents call the start/stop methods directly and are unaffected.
     public func handleIncomingURL(_ url: URL) {
         if url.isFileURL {
             Task { @MainActor [weak self] in
@@ -3629,37 +3665,194 @@ public final class RelocViewModel: ObservableObject {
         }
         let autoRefresh = (param("refresh")?.lowercased() ?? "1") != "0"
 
+        func displayName(_ rawValue: String?) -> String? {
+            guard let rawValue else { return nil }
+            let withoutControls = rawValue
+                .components(separatedBy: .controlCharacters)
+                .joined(separator: " ")
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !withoutControls.isEmpty else { return nil }
+            return String(withoutControls.prefix(80))
+        }
+        func coordinate(_ value: Double) -> String {
+            String(format: "%.6f", value)
+        }
+        func withRefreshNotice(_ summary: String, enabled: Bool) -> String {
+            enabled ? summary + "\n" + L10n.tr("url.confirm.then_refresh") : summary
+        }
+
+        let command: PendingExternalURLCommand
+        switch action {
+        case "stop":
+            let refresh = param("refresh")?.lowercased() == "1"
+            command = PendingExternalURLCommand(
+                action: .stop(refresh: refresh),
+                summary: L10n.tr(refresh ? "url.confirm.stop_refresh" : "url.confirm.stop")
+            )
+        case "refresh":
+            command = PendingExternalURLCommand(
+                action: .refresh,
+                summary: L10n.tr("url.confirm.refresh")
+            )
+        case "start":
+            guard let latStr = param("lat"), let lonStr = param("lon"),
+                  let rawLat = Double(latStr), let rawLon = Double(lonStr),
+                  rawLat.isFinite, rawLon.isFinite,
+                  (-90.0...90.0).contains(rawLat),
+                  (-180.0...180.0).contains(rawLon) else {
+                alertMessage = L10n.tr("intent.error.invalid_coordinate")
+                return
+            }
+            let isGCJ02 = (param("gcj02")?.lowercased() == "1" || param("gcj02")?.lowercased() == "true")
+            let parsedAlt = param("alt").flatMap(Double.init).flatMap {
+                $0.isFinite ? min(50_000.0, max(-500.0, $0)) : nil
+            }
+            let name = displayName(param("name"))
+            let datum = isGCJ02 ? "GCJ-02" : "WGS-84"
+            var summary: String
+            if let name {
+                summary = L10n.format(
+                    "url.confirm.start_named",
+                    name,
+                    coordinate(rawLat),
+                    coordinate(rawLon),
+                    datum
+                )
+            } else {
+                summary = L10n.format(
+                    "url.confirm.start",
+                    coordinate(rawLat),
+                    coordinate(rawLon),
+                    datum
+                )
+            }
+            if let parsedAlt {
+                summary += String(format: " · %.0f m", parsedAlt)
+            }
+            command = PendingExternalURLCommand(
+                action: .start(
+                    latitude: rawLat,
+                    longitude: rawLon,
+                    altitude: parsedAlt,
+                    name: name,
+                    isGCJ02: isGCJ02,
+                    autoRefresh: autoRefresh
+                ),
+                summary: withRefreshNotice(summary, enabled: autoRefresh)
+            )
+        case "route":
+            let routeID = param("id")
+            let routeName = param("name")
+            let route: SavedRoute? = {
+                if let idStr = routeID, let uuid = UUID(uuidString: idStr),
+                   let found = savedRoutes.first(where: { $0.id == uuid }) {
+                    return found
+                }
+                if let name = routeName?.trimmingCharacters(in: .whitespacesAndNewlines), !name.isEmpty {
+                    if let exact = savedRoutes.first(where: { $0.name.caseInsensitiveCompare(name) == .orderedSame }) {
+                        return exact
+                    }
+                    if let partial = savedRoutes.first(where: { $0.name.localizedCaseInsensitiveContains(name) }) {
+                        return partial
+                    }
+                }
+                return nil
+            }()
+            guard let route else {
+                alertMessage = L10n.tr("intent.error.route_not_found")
+                return
+            }
+            let speedOverride = param("speed").flatMap(Double.init)
+            var summary = L10n.format(
+                "url.confirm.route",
+                displayName(route.name) ?? route.name
+            )
+            if let speedOverride, speedOverride.isFinite, speedOverride >= 0.3 {
+                summary += String(format: " · %.1f m/s", min(35.0, speedOverride))
+            }
+            command = PendingExternalURLCommand(
+                action: .route(
+                    id: route.id,
+                    speedOverrideMps: speedOverride,
+                    autoRefresh: autoRefresh
+                ),
+                summary: withRefreshNotice(summary, enabled: autoRefresh)
+            )
+        case "favorite":
+            let idParam = param("id")?.trimmingCharacters(in: .whitespacesAndNewlines)
+            let nameParam = param("name")?.trimmingCharacters(in: .whitespacesAndNewlines)
+            let favorite: FavoriteLocation? = {
+                if let idStr = idParam, !idStr.isEmpty {
+                    if let uuid = UUID(uuidString: idStr) {
+                        return favorites.first(where: { $0.id == uuid })
+                    }
+                    return nil
+                }
+                if let name = nameParam, !name.isEmpty {
+                    if let exact = favorites.first(where: { $0.name.caseInsensitiveCompare(name) == .orderedSame }) {
+                        return exact
+                    }
+                    return favorites.first(where: { $0.name.localizedCaseInsensitiveContains(name) })
+                }
+                return favorites.first
+            }()
+            guard let favorite else {
+                alertMessage = L10n.tr("places.search.empty")
+                return
+            }
+            let summary = L10n.format(
+                "url.confirm.favorite",
+                displayName(favorite.name) ?? favorite.name,
+                coordinate(favorite.latitude),
+                coordinate(favorite.longitude)
+            )
+            command = PendingExternalURLCommand(
+                action: .favorite(id: favorite.id, autoRefresh: autoRefresh),
+                summary: withRefreshNotice(summary, enabled: autoRefresh)
+            )
+        default:
+            return
+        }
+
+        pendingExternalURLCommand = command
+    }
+
+    public func confirmPendingExternalURLCommand() {
+        guard let command = pendingExternalURLCommand else { return }
+        pendingExternalURLCommand = nil
+        guard Date().timeIntervalSince(command.receivedAt) <= 120 else {
+            alertMessage = L10n.tr("url.confirm.expired")
+            return
+        }
+        executeExternalURLCommand(command)
+    }
+
+    public func cancelPendingExternalURLCommand() {
+        pendingExternalURLCommand = nil
+    }
+
+    private func executeExternalURLCommand(_ command: PendingExternalURLCommand) {
         incomingURLTask?.cancel()
         incomingURLTask = Task { @MainActor [weak self] in
             guard let self else { return }
-            switch action {
-            case "stop":
+            switch command.action {
+            case .stop(let refresh):
                 if self.snapshot.isRunning {
                     self.stopAndRestore()
                 }
-                if param("refresh")?.lowercased() == "1" {
+                if refresh {
                     self.launchOneTapRestoreRefresh()
                 }
-            case "refresh":
+            case .refresh:
                 if self.snapshot.isRunning {
                     self.launchOneTapLocationRefresh()
                 } else {
                     self.launchOneTapRestoreRefresh()
                 }
-            case "start":
-                guard let latStr = param("lat"), let lonStr = param("lon"),
-                      let rawLat = Double(latStr), let rawLon = Double(lonStr),
-                      rawLat.isFinite, rawLon.isFinite,
-                      (-90.0...90.0).contains(rawLat),
-                      (-180.0...180.0).contains(rawLon) else {
-                    self.alertMessage = L10n.tr("intent.error.invalid_coordinate")
-                    return
-                }
-                let isGCJ02 = (param("gcj02")?.lowercased() == "1" || param("gcj02")?.lowercased() == "true")
+            case .start(let rawLat, let rawLon, let parsedAlt, let name, let isGCJ02, let autoRefresh):
                 let wgs: CLLocationCoordinate2D = isGCJ02
                     ? CoordinateTransform.gcj02ToWGS84(lat: rawLat, lon: rawLon)
                     : CLLocationCoordinate2D(latitude: rawLat, longitude: rawLon)
-                let parsedAlt = param("alt").flatMap(Double.init).flatMap { $0.isFinite ? min(50_000.0, max(-500.0, $0)) : nil }
                 let loc = TargetLocation(
                     latitude: wgs.latitude,
                     longitude: wgs.longitude,
@@ -3667,7 +3860,7 @@ public final class RelocViewModel: ObservableObject {
                 )
                 await self.startFixedLocationFromShortcut(
                     wgsLocation: loc,
-                    name: param("name"),
+                    name: name,
                     subtitle: nil,
                     resolveAltitude: parsedAlt == nil
                 )
@@ -3679,11 +3872,10 @@ public final class RelocViewModel: ObservableObject {
                         self.launchOneTapLocationRefresh()
                     }
                 }
-            case "route":
-                let speedOverride = param("speed").flatMap(Double.init)
+            case .route(let routeID, let speedOverride, let autoRefresh):
                 let started = await self.startSavedRouteFromShortcut(
-                    routeID: param("id"),
-                    routeName: param("name"),
+                    routeID: routeID.uuidString,
+                    routeName: nil,
                     speedOverrideMps: speedOverride
                 )
                 guard !Task.isCancelled else { return }
@@ -3698,44 +3890,28 @@ public final class RelocViewModel: ObservableObject {
                         self.launchOneTapLocationRefresh()
                     }
                 }
-            case "favorite":
-                let idParam = param("id")?.trimmingCharacters(in: .whitespacesAndNewlines)
-                let nameParam = param("name")?.trimmingCharacters(in: .whitespacesAndNewlines)
-                let hasExplicitFilter = (idParam?.isEmpty == false) || (nameParam?.isEmpty == false)
-                let fav: FavoriteLocation? = {
-                    if let idStr = idParam, !idStr.isEmpty {
-                        if let uuid = UUID(uuidString: idStr) {
-                            return self.favorites.first(where: { $0.id == uuid })
-                        }
-                        return nil
-                    }
-                    if let name = nameParam, !name.isEmpty {
-                        if let exact = self.favorites.first(where: { $0.name.caseInsensitiveCompare(name) == .orderedSame }) {
-                            return exact
-                        }
-                        return self.favorites.first(where: { $0.name.localizedCaseInsensitiveContains(name) })
-                    }
-                    return self.favorites.first
-                }()
-                if let fav {
-                    await self.startFixedLocationFromShortcut(
-                        wgsLocation: TargetLocation(latitude: fav.latitude, longitude: fav.longitude, altitude: fav.altitude),
-                        name: fav.name,
-                        subtitle: fav.subtitle
-                    )
-                    guard !Task.isCancelled else { return }
-                    if autoRefresh {
-                        await self.waitForShortcutAuthReady(timeoutSeconds: 2.5)
-                        guard !Task.isCancelled else { return }
-                        if self.snapshot.isRunning {
-                            self.launchOneTapLocationRefresh()
-                        }
-                    }
-                } else if hasExplicitFilter {
+            case .favorite(let favoriteID, let autoRefresh):
+                guard let favorite = self.favorites.first(where: { $0.id == favoriteID }) else {
                     self.alertMessage = L10n.tr("places.search.empty")
+                    return
                 }
-            default:
-                break
+                await self.startFixedLocationFromShortcut(
+                    wgsLocation: TargetLocation(
+                        latitude: favorite.latitude,
+                        longitude: favorite.longitude,
+                        altitude: favorite.altitude
+                    ),
+                    name: favorite.name,
+                    subtitle: favorite.subtitle
+                )
+                guard !Task.isCancelled else { return }
+                if autoRefresh {
+                    await self.waitForShortcutAuthReady(timeoutSeconds: 2.5)
+                    guard !Task.isCancelled else { return }
+                    if self.snapshot.isRunning {
+                        self.launchOneTapLocationRefresh()
+                    }
+                }
             }
         }
     }

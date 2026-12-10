@@ -16,6 +16,19 @@
 "common.restore" = "Resume";
 "common.enable" = "Open Settings";
 
+/* External URL Confirmation */
+"url.confirm.title" = "Confirm External Request";
+"url.confirm.execute" = "Run";
+"url.confirm.expired" = "This external request expired and was not run.";
+"url.confirm.stop" = "An external link wants to stop virtual location.";
+"url.confirm.stop_refresh" = "An external link wants to stop virtual location and open Location Services settings to refresh.";
+"url.confirm.refresh" = "An external link wants to refresh location and open Location Services settings.";
+"url.confirm.start" = "An external link wants to start virtual location at %@, %@ (%@).";
+"url.confirm.start_named" = "An external link wants to start virtual location at “%@” (%@, %@, %@).";
+"url.confirm.route" = "An external link wants to start the saved route “%@”.";
+"url.confirm.favorite" = "An external link wants to start the saved place “%@” (%@, %@).";
+"url.confirm.then_refresh" = "It will then open Location Services settings to refresh.";
+
 /* Appearance, Map Sources & Styles */
 "appearance.system" = "Follow System";
 "appearance.light" = "Light";

@@ -16,6 +16,19 @@
 "common.restore" = "再開";
 "common.enable" = "設定を開く";
 
+/* External URL Confirmation */
+"url.confirm.title" = "外部リクエストの確認";
+"url.confirm.execute" = "実行";
+"url.confirm.expired" = "この外部リクエストは期限切れのため実行されませんでした。";
+"url.confirm.stop" = "外部リンクが仮想位置情報を停止しようとしています。";
+"url.confirm.stop_refresh" = "外部リンクが仮想位置情報を停止し、位置情報サービス設定を開いて更新しようとしています。";
+"url.confirm.refresh" = "外部リンクが位置情報を更新し、位置情報サービス設定を開こうとしています。";
+"url.confirm.start" = "外部リンクが %@, %@（%@）で仮想位置情報を開始しようとしています。";
+"url.confirm.start_named" = "外部リンクが「%@」（%@, %@、%@）で仮想位置情報を開始しようとしています。";
+"url.confirm.route" = "外部リンクが保存済みルート「%@」を開始しようとしています。";
+"url.confirm.favorite" = "外部リンクが保存済み場所「%@」（%@, %@）を開始しようとしています。";
+"url.confirm.then_refresh" = "その後、更新のため位置情報サービス設定を開きます。";
+
 /* Appearance, Map Sources & Styles */
 "appearance.system" = "システムに合わせる";
 "appearance.light" = "ライト";

@@ -16,6 +16,19 @@
 "common.restore" = "استئناف";
 "common.enable" = "فتح الإعدادات";
 
+/* External URL Confirmation */
+"url.confirm.title" = "تأكيد الطلب الخارجي";
+"url.confirm.execute" = "تشغيل";
+"url.confirm.expired" = "انتهت صلاحية هذا الطلب الخارجي ولم يتم تنفيذه.";
+"url.confirm.stop" = "يريد رابط خارجي إيقاف الموقع الافتراضي.";
+"url.confirm.stop_refresh" = "يريد رابط خارجي إيقاف الموقع الافتراضي وفتح إعدادات خدمات الموقع للتحديث.";
+"url.confirm.refresh" = "يريد رابط خارجي تحديث الموقع وفتح إعدادات خدمات الموقع.";
+"url.confirm.start" = "يريد رابط خارجي بدء الموقع الافتراضي عند %@, %@ (%@).";
+"url.confirm.start_named" = "يريد رابط خارجي بدء الموقع الافتراضي عند «%@» (%@, %@، %@).";
+"url.confirm.route" = "يريد رابط خارجي بدء المسار المحفوظ «%@».";
+"url.confirm.favorite" = "يريد رابط خارجي بدء المكان المحفوظ «%@» (%@, %@).";
+"url.confirm.then_refresh" = "ثم سيفتح إعدادات خدمات الموقع للتحديث.";
+
 /* Appearance, Map Sources & Styles */
 "appearance.system" = "متابعة النظام";
 "appearance.light" = "فاتح";

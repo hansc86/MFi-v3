@@ -61,15 +61,33 @@ struct ContentView: View {
                 viewModel.processPendingInboxFiles()
             }
         }
-        .alert(L10n.tr("common.alert.title"), isPresented: Binding(
-            get: { viewModel.alertMessage != nil },
-            set: { if !$0 { viewModel.alertMessage = nil } }
-        )) {
-            Button(L10n.tr("common.ok"), role: .cancel) {
-                viewModel.alertMessage = nil
+        .alert(
+            viewModel.pendingExternalURLCommand == nil
+                ? L10n.tr("common.alert.title")
+                : L10n.tr("url.confirm.title"),
+            isPresented: Binding(
+                get: {
+                    viewModel.pendingExternalURLCommand != nil || viewModel.alertMessage != nil
+                },
+                // Button actions own the state transitions. Ignoring dismissal here
+                // lets a queued alert replace the confirmation without being cleared.
+                set: { _ in }
+            )
+        ) {
+            if viewModel.pendingExternalURLCommand != nil {
+                Button(L10n.tr("common.cancel"), role: .cancel) {
+                    viewModel.cancelPendingExternalURLCommand()
+                }
+                Button(L10n.tr("url.confirm.execute")) {
+                    viewModel.confirmPendingExternalURLCommand()
+                }
+            } else {
+                Button(L10n.tr("common.ok"), role: .cancel) {
+                    viewModel.alertMessage = nil
+                }
             }
         } message: {
-            Text(viewModel.alertMessage ?? "")
+            Text(viewModel.pendingExternalURLCommand?.summary ?? viewModel.alertMessage ?? "")
         }
     }
 }
