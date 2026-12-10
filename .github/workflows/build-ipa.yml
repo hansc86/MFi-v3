@@ -31,7 +31,8 @@ jobs:
             -configuration Release \
             -sdk iphoneos \
             -destination 'generic/platform=iOS' \
-            -derivedDataPath build/DerivedData \
+            SYMROOT="$PWD/build/Products" \
+            OBJROOT="$PWD/build/Intermediates" \
             CODE_SIGNING_ALLOWED=NO \
             CODE_SIGNING_REQUIRED=NO \
             CODE_SIGN_IDENTITY='' \
@@ -40,7 +41,7 @@ jobs:
       - name: Package unsigned IPA
         run: |
           set -euo pipefail
-          APP_PATH='build/DerivedData/Build/Products/Release-iphoneos/Reloc.app'
+          APP_PATH='build/Products/Release-iphoneos/Reloc.app'
           test -d "$APP_PATH"
           test ! -e "$APP_PATH/MFi/identity.pk8"
           test ! -e "$APP_PATH/MFi/certificate.p7b"
