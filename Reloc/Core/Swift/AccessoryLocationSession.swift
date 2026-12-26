@@ -23,6 +23,7 @@ public struct SessionSnapshot: Equatable, Sendable {
     public var authenticated: Bool = false
     public var activeSentences: [UInt16] = []
     public var packetsAcknowledged: Int = 0
+    public var subscriptionPacketsAcknowledged: Int = 0
     public var lastError: String? = nil
 
     public init() {}
@@ -91,7 +92,11 @@ public final class AccessoryLocationSession {
     private var activeVirtualTransport: RLVirtualAccessoryTransport?
     private var coreLocationConfirmed = false
     private var microJitterEnabled = false
+    private var cellularShieldActive = false
     private var fastBurstUntil: TimeInterval = 0
+    private var forceCadenceBurstUntil: TimeInterval = 0
+    private var pendingImmediateSend = false
+    private var distantReferenceLocation: TargetLocation?
     private var burstMotionPacketsRemaining = 0
     private var pendingReconnectReason: String?
     /// Sticky for a session whose target started (or was moved) outside the Wi-Fi screening radius.
@@ -120,6 +125,7 @@ public final class AccessoryLocationSession {
         id: UUID = UUID(),
         initialLocation: TargetLocation,
         microJitterEnabled: Bool = false,
+        cellularShieldActive: Bool = false,
         trajectoryDriver: TrajectoryDriver? = nil,
         joystickDriver: JoystickDriver? = nil,
         onEvent: @escaping EventCallback,
@@ -135,6 +141,7 @@ public final class AccessoryLocationSession {
         self.id = id
         self.locationBox = LiveLocationBox(initialLocation)
         self.microJitterEnabled = microJitterEnabled
+        self.cellularShieldActive = cellularShieldActive
         self.trajectoryDriver = trajectoryDriver
         self.joystickDriver = joystickDriver
         self.onEvent = onEvent
@@ -169,7 +176,14 @@ public final class AccessoryLocationSession {
     /// Updates whether iOS CoreLocation has confirmed `isProducedByAccessory == true` for the target.
     public func markCoreLocationConfirmed(_ confirmed: Bool) {
         stateLock.lock()
+        let wasConfirmed = coreLocationConfirmed
         coreLocationConfirmed = confirmed
+        if confirmed && !wasConfirmed {
+            let now = Self.monotonicNow
+            if cellularShieldActive || now < fastBurstUntil {
+                forceCadenceBurstUntil = max(forceCadenceBurstUntil, now + 8.0)
+            }
+        } else if !confirmed { forceCadenceBurstUntil = 0 }
         let sock = activeSocket
         stateLock.unlock()
         if confirmed {
@@ -181,12 +195,8 @@ public final class AccessoryLocationSession {
             }
             sock?.nudge()
         } else {
-            if trajectoryDriver?.holdForRelock() == true {
-                emitEvent("trajectory_held_for_relock")
-            }
-            if joystickDriver?.holdForRelock() == true {
-                emitEvent("joystick_held_for_relock")
-            }
+            holdDriversForRelock()
+            if wasConfirmed { sock?.nudge() }
         }
     }
 
@@ -256,6 +266,29 @@ public final class AccessoryLocationSession {
 
     /// Stores the most recent known internal real location so stop-time accuracy degradation
     /// can gently hand control back to `locationd` indoors without user intervention.
+    // binarrii/Reloc cellular shield: <=1.0s cadence floor, 1.2 km distant threshold,
+    // continuous high-authority telemetry while a cellular bearer is live.
+    public func setCellularShieldActive(_ active: Bool) {
+        stateLock.lock(); let changed = cellularShieldActive != active
+        cellularShieldActive = active; let sock = changed ? activeSocket : nil; stateLock.unlock()
+        sock?.nudge()
+    }
+    public func setDistantReferenceLocation(_ location: TargetLocation?) {
+        stateLock.lock(); distantReferenceLocation = location; stateLock.unlock()
+    }
+    /// Bounded 5 Hz forced-cadence shield for network handovers (binarrii/Reloc).
+    public func triggerForcedCadenceShield(seconds: TimeInterval = 15.0) {
+        stateLock.lock()
+        let deadline = Self.monotonicNow + max(1.0, seconds)
+        fastBurstUntil = max(fastBurstUntil, deadline)
+        forceCadenceBurstUntil = max(forceCadenceBurstUntil, deadline)
+        let sock = activeSocket; stateLock.unlock(); sock?.nudge()
+    }
+    private func holdDriversForRelock() {
+        if trajectoryDriver?.holdForRelock() == true { emitEvent("trajectory_held_for_relock") }
+        if joystickDriver?.holdForRelock() == true { emitEvent("joystick_held_for_relock") }
+    }
+
     public func setFallbackRealLocation(_ location: TargetLocation?) {
         stateLock.lock()
         fallbackRealLocation = location
@@ -291,6 +324,7 @@ public final class AccessoryLocationSession {
         markCoreLocationConfirmed(false)
         stateLock.lock()
         burstMotionPacketsRemaining = 0
+        pendingImmediateSend = true
         if reestablishLink {
             longJumpAcquisitionArmed = true
             skipVoidOnReconnect = true
@@ -315,6 +349,7 @@ public final class AccessoryLocationSession {
             acquisitionSamplesRemaining = NMEAAcquisitionProfile.sampleCount
             acquisitionSampleIndex = 0
         }
+        pendingImmediateSend = true
         fastBurstUntil = max(fastBurstUntil, Self.monotonicNow + 18)
         if reestablish {
             skipVoidOnReconnect = true
@@ -403,19 +438,28 @@ public final class AccessoryLocationSession {
         link.sendBestEffort(message, timeout: 0.2)
     }
 
-    private func isFastBurstActive(now: TimeInterval) -> Bool {
-        stateLock.lock()
-        let confirmed = coreLocationConfirmed
-        let burstDeadline = fastBurstUntil
-        stateLock.unlock()
-        return !confirmed && now < burstDeadline
+    private func burstStatus(now: TimeInterval) -> (cadenceBurst: Bool, inBurstWindow: Bool) {
+        stateLock.lock(); let confirmed = coreLocationConfirmed
+        let burstDeadline = fastBurstUntil; let forcedDeadline = forceCadenceBurstUntil; stateLock.unlock()
+        let inWindow = now < burstDeadline; let forced = now < forcedDeadline
+        return (cadenceBurst: (!confirmed && inWindow) || forced, inBurstWindow: inWindow || forced)
+    }
+    private func isDistantTarget(_ target: TargetLocation) -> Bool {
+        stateLock.lock(); let reference = distantReferenceLocation ?? fallbackRealLocation
+        let cellular = cellularShieldActive; stateLock.unlock()
+        guard let reference else { return true }
+        return RouteGeometry.distanceMeters(lat1: reference.latitude, lon1: reference.longitude,
+            lat2: target.latitude, lon2: target.longitude) > (cellular ? 1_200.0 : 15_000.0)
+    }
+    private func effectiveSendInterval(configured: TimeInterval) -> TimeInterval {
+        if let joy = joystickDriver { return joy.isActivelyMoving() ? min(configured, 0.5) : min(configured, 1.0) }
+        if trajectoryDriver != nil { return min(configured, 1.0) }
+        stateLock.lock(); let cellular = cellularShieldActive; stateLock.unlock()
+        return cellular ? min(configured, 1.0) : configured
     }
 
-    private func isConfirmedAndJitter() -> (confirmed: Bool, jitter: Bool) {
-        stateLock.lock()
-        let result = (coreLocationConfirmed, microJitterEnabled)
-        stateLock.unlock()
-        return result
+    private func isConfirmedJitterAndCellular() -> (confirmed: Bool, jitter: Bool, cellular: Bool) {
+        stateLock.lock(); let r = (coreLocationConfirmed, microJitterEnabled, cellularShieldActive); stateLock.unlock(); return r
     }
 
     /// Verifies a local virtual endpoint through a real iAP2 SYN exchange, without pairing.
@@ -484,12 +528,21 @@ public final class AccessoryLocationSession {
                         shouldReconnect = false
                     case .reconnectRequested(let reason, let count):
                         finalSnapshot.packetsAcknowledged = count
+                        finalSnapshot.linkReady = false; finalSnapshot.identified = false
+                        finalSnapshot.authenticated = false; finalSnapshot.activeSentences = []
+                        finalSnapshot.subscriptionPacketsAcknowledged = 0
                         consecutiveFailures = 0
-                        reconnectDelay = 0.4
+                        reconnectDelay = 0.08
+                        self.holdDriversForRelock(); self.onSnapshot(finalSnapshot)
                         self.onReconnecting?()
                         self.emitEvent("virtual_accessory_reconnecting", details: ["reason": reason])
                     case .recoverableError(let message, let didSendPackets, let count):
                         finalSnapshot.packetsAcknowledged = count
+                        finalSnapshot.linkReady = false; finalSnapshot.identified = false
+                        finalSnapshot.authenticated = false; finalSnapshot.activeSentences = []
+                        finalSnapshot.subscriptionPacketsAcknowledged = 0
+                        finalSnapshot.lastError = message
+                        self.holdDriversForRelock(); self.onSnapshot(finalSnapshot)
                         if didSendPackets {
                             consecutiveFailures = 0
                             reconnectDelay = 0.5
@@ -519,7 +572,11 @@ public final class AccessoryLocationSession {
                         finalSnapshot.lastError = message
                         shouldReconnect = false
                     } else {
+                        finalSnapshot.linkReady = false; finalSnapshot.identified = false
+                        finalSnapshot.authenticated = false; finalSnapshot.activeSentences = []
+                        finalSnapshot.subscriptionPacketsAcknowledged = 0
                         finalSnapshot.lastError = message
+                        self.holdDriversForRelock()
                         self.onSnapshot(finalSnapshot)
                         self.onReconnecting?()
                         reconnectDelay = min(30.0, 0.5 * pow(2.0, Double(min(consecutiveFailures - 1, 6))))
@@ -746,19 +803,13 @@ public final class AccessoryLocationSession {
                     pollSlice = min(0.5, max(0.01, authDeadline - now))
                 } else if configuration.mode == .send,
                           !activeSentences.isEmpty {
-                    let burstActive = isFastBurstActive(now: now)
-                    let effectiveInterval: TimeInterval
-                    if let joy = joystickDriver {
-                        effectiveInterval = joy.isActivelyMoving() ? min(configuration.intervalSeconds, 0.5) : min(configuration.intervalSeconds, 1.0)
-                    } else if trajectoryDriver != nil {
-                        effectiveInterval = min(configuration.intervalSeconds, 1.0)
-                    } else {
-                        effectiveInterval = configuration.intervalSeconds
-                    }
+                    let burst = burstStatus(now: now)
+                    stateLock.lock(); let hasImmediate = pendingImmediateSend; stateLock.unlock()
+                    let effectiveInterval = effectiveSendInterval(configured: configuration.intervalSeconds)
                     let nextDue = activeSentences.map { id -> TimeInterval in
                         let last = lastSent[id] ?? -.infinity
                         let minReq = minIntervals[id] ?? 0.25
-                        let required = burstActive ? max(0.25, minReq) : max(effectiveInterval, minReq)
+                        let required = hasImmediate ? 0 : (burst.cadenceBurst ? 0.20 : max(effectiveInterval, minReq))
                         return last.isFinite ? (last + required) : now
                     }.min() ?? (now + 1.0)
                     pollSlice = min(2.0, max(0.01, nextDue - now))
@@ -841,6 +892,7 @@ public final class AccessoryLocationSession {
                         stateLock.unlock()
                         triggerFastBurst(seconds: 15.0)
                         snapshot.activeSentences = activeSentences.sorted()
+                        snapshot.subscriptionPacketsAcknowledged = 0
                         onSnapshot(snapshot)
                         emitEvent("location_requested", details: [
                             "sentences": snapshot.activeSentences.map(Int.init),
@@ -856,6 +908,7 @@ public final class AccessoryLocationSession {
                         sawLocationStopped = true
                         activeSentences.removeAll()
                         snapshot.activeSentences = []
+                        snapshot.subscriptionPacketsAcknowledged = 0
                         onSnapshot(snapshot)
                         emitEvent("location_stopped")
                         onLocationStopped?()
@@ -870,24 +923,19 @@ public final class AccessoryLocationSession {
                    snapshot.authenticated,
                    !activeSentences.isEmpty,
                    !isCancelled() {
+                    stateLock.lock(); let sendImmediately = pendingImmediateSend; pendingImmediateSend = false; stateLock.unlock()
+                    if sendImmediately { lastSent.removeAll(); snapshot.subscriptionPacketsAcknowledged = 0; telemetrySynthesizer.resetStationaryDrift() }
                     let tickNow = Self.monotonicNow
-                    let burstActive = isFastBurstActive(now: tickNow)
-                    let effectiveInterval: TimeInterval
-                    if let joy = joystickDriver {
-                        effectiveInterval = joy.isActivelyMoving() ? min(configuration.intervalSeconds, 0.5) : min(configuration.intervalSeconds, 1.0)
-                    } else if trajectoryDriver != nil {
-                        effectiveInterval = min(configuration.intervalSeconds, 1.0)
-                    } else {
-                        effectiveInterval = configuration.intervalSeconds
-                    }
+                    let burst = burstStatus(now: tickNow)
+                    let effectiveInterval = effectiveSendInterval(configured: configuration.intervalSeconds)
                     let due = activeSentences.sorted().filter { id in
                         let last = lastSent[id] ?? -.infinity
                         let minReq = minIntervals[id] ?? 0.25
-                        let required = burstActive ? max(0.25, minReq) : max(effectiveInterval, minReq)
+                        let required = burst.cadenceBurst ? 0.20 : max(effectiveInterval, minReq)
                         return tickNow - last >= required
                     }
                     if !due.isEmpty {
-                        let (confirmed, jitter) = isConfirmedAndJitter()
+                        let (confirmed, jitter, cellular) = isConfirmedJitterAndCellular()
                         // Only apply stationary micro-jitter after CoreLocation confirms lock:
                         // applying ±0.6m random hops at 4 Hz during unconfirmed fastBurst creates
                         // unphysical 4–5 m/s jumps while claiming speedKnots = 0.0.
@@ -918,10 +966,13 @@ public final class AccessoryLocationSession {
                             }
                         }
 
+                        let distantTarget = isDistantTarget(target)
                         var frame = telemetrySynthesizer.synthesize(
                             for: target,
                             confirmed: confirmed,
-                            microJitterEnabled: jitter
+                            microJitterEnabled: jitter || cellular,
+                            highAuthority: !confirmed || burst.inBurstWindow || cellular || distantTarget,
+                            applySmoothStationaryJitter: trajectoryDriver == nil && joystickDriver == nil && confirmed && (jitter || cellular)
                         )
 
                         stateLock.lock()
@@ -961,11 +1012,12 @@ public final class AccessoryLocationSession {
                         }
                         let hadError = snapshot.lastError != nil
                         snapshot.packetsAcknowledged += 1
+                        snapshot.subscriptionPacketsAcknowledged += 1
                         snapshot.lastError = nil
 
                         // During acquisition (unconfirmed), push every ACK to update the live status pill.
                         // Once confirmed in steady state, throttle pure counter updates to reduce main-thread wakeups.
-                        if !confirmed || hadError || snapshot.packetsAcknowledged == 1 || snapshot.packetsAcknowledged % 15 == 0 {
+                        if !confirmed || hadError || snapshot.subscriptionPacketsAcknowledged <= 2 || snapshot.packetsAcknowledged == 1 || snapshot.packetsAcknowledged % 15 == 0 {
                             onSnapshot(snapshot)
                         }
 

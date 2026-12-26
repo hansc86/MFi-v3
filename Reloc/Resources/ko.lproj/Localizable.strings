@@ -524,3 +524,7 @@
 "longjump.action.got_it" = "확인";
 "longjump.action.rules" = "프록시 규칙";
 "longjump.banner.button" = "점검 목록";
+"settings.airborne.title" = "Airborne Anti-Screening";
+"settings.airborne.on_hint" = "Registers as airborne so locationd relaxes accessory screening";
+"settings.airborne.off_hint" = "Off: standard navigation activity type";
+"settings.airborne.reduced_accuracy_hint" = "Needs Full Accuracy location permission to take effect";

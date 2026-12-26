@@ -524,3 +524,7 @@
 "longjump.action.got_it" = "知道了";
 "longjump.action.rules" = "防回弹规则";
 "longjump.banner.button" = "操作清单";
+"settings.airborne.title" = "Airborne 防筛查";
+"settings.airborne.on_hint" = "以航空活动类型注册，让 locationd 放松外设坐标筛查";
+"settings.airborne.off_hint" = "关：标准导航活动类型";
+"settings.airborne.reduced_accuracy_hint" = "需要定位「精确位置」权限才生效";

@@ -244,6 +244,13 @@ public struct NMEATelemetrySynthesizer: Sendable {
     private var ticksUntilSatelliteStep: Int
     private var ticksUntilHdopStep: Int
     private var ticksUntilGeoidStep: Int
+    private var driftNorthMeters: Double = 0
+    private var driftEastMeters: Double = 0
+    private var driftAltitudeMeters: Double = 0
+
+    public mutating func resetStationaryDrift() {
+        driftNorthMeters = 0; driftEastMeters = 0; driftAltitudeMeters = 0
+    }
 
     public init() {
         self.satellites = Int.random(in: 10...12)
@@ -264,9 +271,25 @@ public struct NMEATelemetrySynthesizer: Sendable {
     public mutating func synthesize(
         for rawLocation: TargetLocation,
         confirmed: Bool,
-        microJitterEnabled: Bool
+        microJitterEnabled: Bool,
+        highAuthority: Bool = false,
+        applySmoothStationaryJitter: Bool = false
     ) -> Frame {
         var loc = rawLocation
+        // binarrii/Reloc: first-order damped smooth stationary drift (<=0.28 m radial).
+        if applySmoothStationaryJitter && microJitterEnabled && confirmed && loc.speedKnots <= 0.01 {
+            let angle = Double.random(in: 0..<(2.0 * .pi))
+            let step = Double.random(in: 0.01...0.08)
+            driftNorthMeters = driftNorthMeters * 0.90 + step * cos(angle)
+            driftEastMeters = driftEastMeters * 0.90 + step * sin(angle)
+            let radius = hypot(driftNorthMeters, driftEastMeters)
+            if radius > 0.28 { let k = 0.28 / radius; driftNorthMeters *= k; driftEastMeters *= k }
+            driftAltitudeMeters = min(0.22, max(-0.22, driftAltitudeMeters * 0.88 + Double.random(in: -0.04...0.04)))
+            loc.latitude = min(90, max(-90, loc.latitude + driftNorthMeters / 111_320.0))
+            let cosLat = max(0.01, cos(loc.latitude * .pi / 180.0))
+            loc.longitude = min(180, max(-180, loc.longitude + driftEastMeters / (111_320.0 * cosLat)))
+            loc.altitude = min(50_000, max(-500, (loc.altitude.isFinite ? loc.altitude : 10) + driftAltitudeMeters))
+        } else { resetStationaryDrift() }
 
         // 1. Geoid separation: physically anchored to EGM96(lat, lon) with imperceptible ±0.1 m slow drift.
         let baseGeoid = NMEAGenerator.estimatedGeoidSeparation(
@@ -287,7 +310,11 @@ public struct NMEATelemetrySynthesizer: Sendable {
         // 2. Satellites & HDOP: keep high-confidence values during acquisition, then smooth random walk.
         let effectiveSatellites: Int
         let effectiveHdop: Double
-        if confirmed {
+        if highAuthority || !confirmed {
+            // binarrii/Reloc high-authority window: 12 sats / 0.4 HDOP.
+            effectiveSatellites = 12
+            effectiveHdop = 0.4
+        } else if confirmed {
             ticksUntilSatelliteStep -= 1
             if ticksUntilSatelliteStep <= 0 {
                 let delta: Int
@@ -323,9 +350,6 @@ public struct NMEATelemetrySynthesizer: Sendable {
 
             effectiveSatellites = satellites
             effectiveHdop = hdop
-        } else {
-            effectiveSatellites = max(10, satellites)
-            effectiveHdop = 0.5
         }
 
         // 3. Speed & course: preserve real motion kinematics; add realistic stationary receiver noise when idle.

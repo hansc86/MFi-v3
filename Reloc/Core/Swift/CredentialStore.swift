@@ -295,6 +295,7 @@ public final class CredentialStore {
         static let duration = "reloc.duration"
         static let gcj02Correction = "reloc.gcj02Correction"
         static let microJitter = "reloc.microJitter"
+        static let airborneAntiScreening = "reloc.airborneAntiScreening"
         static let backgroundLocationIndicator = "reloc.backgroundLocationIndicator"
         static let appearance = "reloc.appearance"
         static let language = L10n.languageDefaultsKey
@@ -344,6 +345,15 @@ public final class CredentialStore {
     public var microJitterEnabled: Bool {
         get { defaults.bool(forKey: Keys.microJitter) }
         set { defaults.set(newValue, forKey: Keys.microJitter) }
+    }
+
+    /// Airborne anti-screening (binarrii/Reloc): default ON.
+    public var airborneAntiScreeningEnabled: Bool {
+        get {
+            if defaults.object(forKey: Keys.airborneAntiScreening) == nil { return true }
+            return defaults.bool(forKey: Keys.airborneAntiScreening)
+        }
+        set { defaults.set(newValue, forKey: Keys.airborneAntiScreening) }
     }
 
     public var backgroundLocationIndicatorEnabled: Bool {

@@ -90,6 +90,15 @@ public final class RelocViewModel: ObservableObject {
             session?.setMicroJitterEnabled(microJitterEnabled)
         }
     }
+    @Published public var airborneAntiScreeningEnabled: Bool {
+        didSet {
+            store.airborneAntiScreeningEnabled = airborneAntiScreeningEnabled
+            keepAlive.setAirborneAntiScreeningEnabled(airborneAntiScreeningEnabled)
+        }
+    }
+    @Published public private(set) var cellularSnapshot = CellularLinkSnapshot()
+    private let cellularMonitor = CellularStateMonitor()
+    private var lastCellularSnapshot: CellularLinkSnapshot?
     @Published public var backgroundLocationIndicatorEnabled: Bool {
         didSet {
             store.backgroundLocationIndicatorEnabled = backgroundLocationIndicatorEnabled
@@ -407,6 +416,22 @@ public final class RelocViewModel: ObservableObject {
         return dist > 15_000.0
     }
 
+    private func handleCellularSnapshotUpdate(_ snap: CellularLinkSnapshot) {
+        let previous = lastCellularSnapshot
+        lastCellularSnapshot = snap
+        if cellularSnapshot != snap { cellularSnapshot = snap }
+        session?.setCellularShieldActive(snap.isCellularBearerActive)
+        guard let previous else { return }
+        let handover = previous.isSatisfied != snap.isSatisfied
+            || previous.isPrimaryCellular != snap.isPrimaryCellular
+            || previous.isCellularBearerActive != snap.isCellularBearerActive
+            || previous.activeCellularInterfaces != snap.activeCellularInterfaces
+        if handover && session != nil {
+            session?.triggerForcedCadenceShield(seconds: 15.0)
+            keepAlive.nudgeLocationSubscription()
+        }
+    }
+
     /// Effective PiP refresh countdown seconds (honoring Auto distant escalation or user override).
     public var effectiveRefreshCountdownSeconds: Int {
         refreshCountdownPreset.effectiveSeconds(isDistant: isDistantFromRealLocation || isInspectedLocationDistant)
@@ -425,6 +450,7 @@ public final class RelocViewModel: ObservableObject {
         self.durationSeconds = store.durationSeconds
         self.gcj02CorrectionEnabled = store.gcj02CorrectionEnabled
         self.microJitterEnabled = store.microJitterEnabled
+        self.airborneAntiScreeningEnabled = store.airborneAntiScreeningEnabled
         self.backgroundLocationIndicatorEnabled = store.backgroundLocationIndicatorEnabled
         self.appearanceMode = store.appearanceMode
         self.appLanguage = store.appLanguage
@@ -453,6 +479,12 @@ public final class RelocViewModel: ObservableObject {
         self.lastKnownRealLocation = store.loadCachedRealLocation()
         self.lastPersistedRealLocation = self.lastKnownRealLocation
         self.keepAlive.setBackgroundIndicatorEnabled(self.backgroundLocationIndicatorEnabled)
+        self.keepAlive.setAirborneAntiScreeningEnabled(self.airborneAntiScreeningEnabled)
+        // binarrii/Reloc dual-SIM cellular bearer + handover shield.
+        self.cellularMonitor.onUpdate = { [weak self] snap in
+            Task { @MainActor in self?.handleCellularSnapshotUpdate(snap) }
+        }
+        self.cellularMonitor.start()
         self.refreshMFiCredentials()
 
         LocationRefreshPresenter.shared.onGuideClosed = { [weak self] in
@@ -2240,6 +2272,7 @@ public final class RelocViewModel: ObservableObject {
             id: sessionID,
             initialLocation: targetLocation,
             microJitterEnabled: microJitterEnabled,
+            cellularShieldActive: cellularSnapshot.isCellularBearerActive,
             trajectoryDriver: trajectoryDriver,
             joystickDriver: joystickDriver,
             onEvent: { [weak self] event in
@@ -2360,6 +2393,7 @@ public final class RelocViewModel: ObservableObject {
             }
         )
         newSession.setFallbackRealLocation(lastKnownRealLocation)
+        newSession.setDistantReferenceLocation(lastKnownRealLocation)
         if isInspectedLocationDistant {
             newSession.armLongJumpAcquisition()
         }
@@ -2753,6 +2787,7 @@ public final class RelocViewModel: ObservableObject {
                 let real = TargetLocation(latitude: telemetry.latitude, longitude: telemetry.longitude, altitude: telemetry.altitude)
                 lastKnownRealLocation = real
                 session?.setFallbackRealLocation(real)
+                session?.setDistantReferenceLocation(real)
                 let shouldPersist: Bool
                 if let prev = lastPersistedRealLocation {
                     shouldPersist = RouteGeometry.distanceMeters(
@@ -3656,7 +3691,7 @@ public final class RelocViewModel: ObservableObject {
             }
             return
         }
-        guard url.scheme?.lowercased() == "reloc" else { return }
+        guard url.scheme?.lowercased() == "relocair" else { return }
         let action = (url.host ?? "").lowercased()
         let components = URLComponents(url: url, resolvingAgainstBaseURL: false)
         let queryItems = components?.queryItems ?? []
