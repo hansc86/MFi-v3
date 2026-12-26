@@ -314,7 +314,9 @@ public struct NMEATelemetrySynthesizer: Sendable {
             // binarrii/Reloc high-authority window: 12 sats / 0.4 HDOP.
             effectiveSatellites = 12
             effectiveHdop = 0.4
-        } else if confirmed {
+        } else {
+            // !highAuthority && confirmed (the only remaining case); bare else so
+            // definite-initialization analysis can prove both lets are set.
             ticksUntilSatelliteStep -= 1
             if ticksUntilSatelliteStep <= 0 {
                 let delta: Int
