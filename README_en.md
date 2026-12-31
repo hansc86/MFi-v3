@@ -124,9 +124,13 @@ iOS `CLNmeaScreener` compares accessory NMEA with nearby Wi-Fi and cell data. Be
 
 ## Anti-snapback proxy rules
 
-When a proxy is used, reject only the two location-verification hosts. Do not wildcard-block `ls.apple.com`, or Apple Maps tiles, search, and routing stop working.
+When a proxy is used, reject only the four location-verification hosts. Do not wildcard-block `ls.apple.com`, or Apple Maps tiles, search, and routing stop working.
 
 In Reloc: **Settings → Anti-Snapback Proxy Rules**. Formats include Surge, Shadowrocket, Loon, and Clash / Quantumult X.
+
+### Airborne anti-screening (RelocAir addition)
+
+Besides the proxy rules, RelocAir adds an airborne mode under **Settings → Airborne Anti-Screening** (from binarrii/Reloc 1.2.3): the keep-alive location registers with the airborne activity type (`.airborne`) and re-registers periodically, aiming to make `locationd` relax `CLNmeaScreener` checks of the virtual accessory coordinates against ground Wi-Fi / cell data, so distant coordinates are less likely to be screened out and snap back. It complements the four REJECT rules above: airborne addresses on-device screening, while the rules block online verification (gs-loc for Wi-Fi/cell assistance, cl2 / cl2-cn for cellular tile lookup). Precise Location permission is required; dual-SIM network switches re-register automatically. Results vary by iOS version; on iOS 27.3.1 it noticeably extends hold time, but does not guarantee coordinates never snap back.
 
 **Surge / Shadowrocket / Loon**
 
