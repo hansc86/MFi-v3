@@ -13,7 +13,7 @@ public enum MFiImportedCredentialStore {
         case failed
     }
 
-    private static let service = "dev.reloc.ios.mfi"
+    private static let service = "dev.reloc.air.mfi"
     private static let certificateAccount = "certificate.p7b"
     private static let privateKeyAccount = "identity.pk8"
 

@@ -1,3 +1,5 @@
+// Ported from binarrii/Reloc (airborne anti-screening / session recovery, commit 33317ce lineage).
+// Original project: Reukix/Reloc (AGPL-3.0); binarrii additions MITNC-1.0 (non-commercial). Attribution retained.
 import CoreLocation
 import Foundation
 import UIKit
@@ -21,15 +23,20 @@ public final class BackgroundKeepAlive: NSObject, CLLocationManagerDelegate {
     private var locationSubscriptionActive = false
     private var isLocationUpdating = false
     private var keepTransientTaskActive = false
+    private var needsForegroundActivitySessionRebuild = false
     private var observersInstalled = false
     private var hasRequestedAlwaysUpgrade = false
     private var lastAuthStatus: CLAuthorizationStatus?
     private var lastRefreshToggleAt: TimeInterval = 0
     private var lastLocationCallbackAt: TimeInterval = 0
     private var subscriptionActivatedAt: TimeInterval = 0
+    private var accuracyPulseGeneration: UInt64 = 0
     public private(set) var showsBackgroundIndicator: Bool = true
+    public private(set) var airborneAntiScreeningEnabled: Bool = true
 
     public var onDiagnostic: ((String, [String: Any]) -> Void)?
+    /// When false, status snapshots are not built or delivered. Location keep-alive is unchanged.
+    public var recordsDiagnostics = true
     public var onLocationUpdate: ((CLLocation) -> Void)?
     public var onAuthorizationChange: ((CLAuthorizationStatus, CLAccuracyAuthorization) -> Void)?
     public var onForegroundResume: (() -> Void)?
@@ -73,6 +80,7 @@ public final class BackgroundKeepAlive: NSObject, CLLocationManagerDelegate {
         isActive = true
         locationSubscriptionActive = false
         keepTransientTaskActive = true
+        needsForegroundActivitySessionRebuild = false
         lastAuthStatus = locationManager.authorizationStatus
         lastLocationCallbackAt = 0
         subscriptionActivatedAt = 0
@@ -88,7 +96,6 @@ public final class BackgroundKeepAlive: NSObject, CLLocationManagerDelegate {
     public func activateLocationSubscription(forceRestart: Bool = true) {
         guard isActive else { return }
         locationSubscriptionActive = true
-        keepTransientTaskActive = false
         if subscriptionActivatedAt == 0 {
             subscriptionActivatedAt = Self.monotonicNow
         }
@@ -118,11 +125,17 @@ public final class BackgroundKeepAlive: NSObject, CLLocationManagerDelegate {
         locationManager.allowsBackgroundLocationUpdates = true
         locationManager.pausesLocationUpdatesAutomatically = false
         locationManager.showsBackgroundLocationIndicator = showsBackgroundIndicator
+        accuracyPulseGeneration &+= 1
+        let pulseGen = accuracyPulseGeneration
         locationManager.desiredAccuracy = kCLLocationAccuracyBest
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) { [weak self] in
-            guard let self, self.isActive, self.locationSubscriptionActive else { return }
+            guard let self,
+                  self.isActive,
+                  self.locationSubscriptionActive,
+                  self.accuracyPulseGeneration == pulseGen else { return }
             let currentStatus = self.locationManager.authorizationStatus
             guard currentStatus == .authorizedAlways || currentStatus == .authorizedWhenInUse else { return }
+            self.applyEffectiveActivityType(pulseIfAirborne: true)
             self.locationManager.desiredAccuracy = kCLLocationAccuracyBestForNavigation
             self.locationManager.startUpdatingLocation()
             self.isLocationUpdating = true
@@ -175,10 +188,15 @@ public final class BackgroundKeepAlive: NSObject, CLLocationManagerDelegate {
         locationSubscriptionActive = false
         isLocationUpdating = false
         keepTransientTaskActive = false
+        needsForegroundActivitySessionRebuild = false
         lastLocationCallbackAt = 0
         subscriptionActivatedAt = 0
+        accuracyPulseGeneration &+= 1
         stopWatchdog()
 
+        // Reset activityType BEFORE stopUpdatingLocation() so locationd immediately
+        // unregisters Notification 0x1d (hasAirborneClient = 0) for instant real-location recovery.
+        locationManager.activityType = .otherNavigation
         locationManager.stopUpdatingLocation()
         locationManager.allowsBackgroundLocationUpdates = false
         locationManager.showsBackgroundLocationIndicator = false
@@ -189,28 +207,55 @@ public final class BackgroundKeepAlive: NSObject, CLLocationManagerDelegate {
 
     /// Call after global Location Services is toggled OFF -> ON (e.g. `0xFFFC` -> `0xFFFA`),
     /// because turning Location Services off invalidates the previous `CLBackgroundActivitySession`.
-    public func refreshAfterLocationToggle() {
-        guard isActive else { return }
+    /// Returns `true` when the refresh executed, or `false` if skipped/throttled by cooldown.
+    @discardableResult
+    public func refreshAfterLocationToggle(force: Bool = false) -> Bool {
+        guard isActive else { return false }
         let status = locationManager.authorizationStatus
         // Ignore early 0xFFFA callbacks while CoreLocation still reports denied/restricted;
         // restarting CLBackgroundActivitySession before authorization recovers causes a 0xFFFC/0xFFFA bounce loop.
-        guard status == .authorizedAlways || status == .authorizedWhenInUse else { return }
+        guard status == .authorizedAlways || status == .authorizedWhenInUse else { return false }
         let now = Self.monotonicNow
-        guard now - lastRefreshToggleAt >= 1.5 else { return }
+        let minCooldown: TimeInterval = force ? 0.15 : 1.5
+        guard now - lastRefreshToggleAt >= minCooldown else { return false }
         lastRefreshToggleAt = now
-        let inBackground = UIApplication.shared.applicationState == .background
-        // Avoid tearing down an existing CLBackgroundActivitySession while in the background;
-        // if Location Services was previously disabled, locationManagerDidChangeAuthorization
-        // already invalidated it so startBackgroundActivitySessionIfAvailable() will recreate it cleanly.
-        if !inBackground {
-            invalidateBackgroundActivitySession()
+        locationSubscriptionActive = true
+
+        if #available(iOS 17.0, *), shouldHoldBackgroundActivitySession {
+            if backgroundActivitySession != nil {
+                // Overlap replacement (1 -> 2 -> 1) so active session count never drops to 0.
+                let previous = backgroundActivitySession as? CLBackgroundActivitySession
+                let replacement = CLBackgroundActivitySession()
+                backgroundActivitySession = replacement
+                needsForegroundActivitySessionRebuild = (UIApplication.shared.applicationState != .active)
+                previous?.invalidate()
+            } else {
+                startBackgroundActivitySessionIfAvailable()
+            }
+        } else {
+            startBackgroundActivitySessionIfAvailable()
         }
-        startBackgroundActivitySessionIfAvailable()
+
         startBackgroundLocation(forceRestart: false)
-        if isLocationUpdating {
-            locationManager.startUpdatingLocation()
+        accuracyPulseGeneration &+= 1
+        let pulseGen = accuracyPulseGeneration
+        locationManager.desiredAccuracy = kCLLocationAccuracyBest
+        locationManager.startUpdatingLocation()
+        isLocationUpdating = true
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.10) { [weak self] in
+            guard let self,
+                  self.isActive,
+                  self.locationSubscriptionActive,
+                  self.accuracyPulseGeneration == pulseGen else { return }
+            let currentStatus = self.locationManager.authorizationStatus
+            guard currentStatus == .authorizedAlways || currentStatus == .authorizedWhenInUse else { return }
+            self.applyEffectiveActivityType(pulseIfAirborne: true)
+            self.locationManager.desiredAccuracy = kCLLocationAccuracyBestForNavigation
+            self.locationManager.startUpdatingLocation()
+            self.isLocationUpdating = true
         }
         emitStatus("keepalive_refreshed")
+        return true
     }
 
     /// Enables or disables the system Dynamic Island / status bar background location indicator.
@@ -227,7 +272,7 @@ public final class BackgroundKeepAlive: NSObject, CLLocationManagerDelegate {
             return
         }
         locationManager.showsBackgroundLocationIndicator = enabled
-        if enabled {
+        if shouldHoldBackgroundActivitySession {
             startBackgroundActivitySessionIfAvailable()
         } else {
             invalidateBackgroundActivitySession()
@@ -243,23 +288,78 @@ public final class BackgroundKeepAlive: NSObject, CLLocationManagerDelegate {
         emitStatus("keepalive_indicator_updated")
     }
 
+    /// Enables or disables `.airborne` activityType anti-screening registration with `locationd`.
+    public func setAirborneAntiScreeningEnabled(_ enabled: Bool) {
+        guard airborneAntiScreeningEnabled != enabled else { return }
+        airborneAntiScreeningEnabled = enabled
+        if isActive && locationSubscriptionActive {
+            applyEffectiveActivityType(pulseIfAirborne: true)
+            emitStatus("keepalive_activity_type_updated")
+        } else if !enabled {
+            locationManager.activityType = .otherNavigation
+        }
+    }
+
+    /// Applies `.airborne` when active, enabled, authorized, and at full accuracy; otherwise
+    /// `.otherNavigation`. Pulsing `.otherNavigation` -> `.airborne` forces CoreLocation to emit
+    /// `kCLConnectionMessageActivityType = 5` XPC so `locationd` re-registers `Notification 0x1d`
+    /// even after global Location Services toggles.
+    private func applyEffectiveActivityType(pulseIfAirborne: Bool) {
+        let status = locationManager.authorizationStatus
+        let authorized = (status == .authorizedAlways || status == .authorizedWhenInUse)
+        let fullAccuracy = (locationManager.accuracyAuthorization == .fullAccuracy)
+        let wantAirborne = isActive && airborneAntiScreeningEnabled && authorized && fullAccuracy
+
+        if wantAirborne {
+            if pulseIfAirborne || locationManager.activityType != .airborne {
+                locationManager.activityType = .otherNavigation
+                locationManager.activityType = .airborne
+            }
+        } else if locationManager.activityType != .otherNavigation {
+            locationManager.activityType = .otherNavigation
+        }
+    }
+
     // MARK: - Background Location Keep-Alive
 
+    /// Holds `CLBackgroundActivitySession` whenever the user enables the indicator OR has not yet
+    /// granted Always authorization, preventing OS background suspension under WhenInUse.
+    private var shouldHoldBackgroundActivitySession: Bool {
+        showsBackgroundIndicator || locationManager.authorizationStatus != .authorizedAlways
+    }
+
     private func startBackgroundActivitySessionIfAvailable() {
-        guard showsBackgroundIndicator else {
+        let status = locationManager.authorizationStatus
+        guard status == .authorizedAlways || status == .authorizedWhenInUse else {
+            needsForegroundActivitySessionRebuild = false
+            invalidateBackgroundActivitySession()
+            return
+        }
+        guard shouldHoldBackgroundActivitySession else {
+            needsForegroundActivitySessionRebuild = false
             invalidateBackgroundActivitySession()
             return
         }
         if #available(iOS 17.0, *), backgroundActivitySession == nil {
             backgroundActivitySession = CLBackgroundActivitySession()
+            needsForegroundActivitySessionRebuild = (UIApplication.shared.applicationState != .active)
         }
     }
 
     private func invalidateBackgroundActivitySession() {
+        let hadSession = (backgroundActivitySession != nil)
         if #available(iOS 17.0, *) {
             (backgroundActivitySession as? CLBackgroundActivitySession)?.invalidate()
         }
         backgroundActivitySession = nil
+        needsForegroundActivitySessionRebuild = false
+        if hadSession && isActive && isLocationUpdating {
+            let status = locationManager.authorizationStatus
+            if status == .authorizedAlways || status == .authorizedWhenInUse {
+                locationManager.showsBackgroundLocationIndicator = showsBackgroundIndicator
+                locationManager.startUpdatingLocation()
+            }
+        }
     }
 
     private func startBackgroundLocation(forceRestart: Bool = false) {
@@ -282,9 +382,10 @@ public final class BackgroundKeepAlive: NSObject, CLLocationManagerDelegate {
         }
 
         startBackgroundActivitySessionIfAvailable()
+        accuracyPulseGeneration &+= 1
         locationManager.desiredAccuracy = kCLLocationAccuracyBestForNavigation
         locationManager.distanceFilter = kCLDistanceFilterNone
-        locationManager.activityType = .otherNavigation
+        applyEffectiveActivityType(pulseIfAirborne: true)
         locationManager.allowsBackgroundLocationUpdates = true
         locationManager.pausesLocationUpdatesAutomatically = false
         locationManager.showsBackgroundLocationIndicator = showsBackgroundIndicator
@@ -298,6 +399,7 @@ public final class BackgroundKeepAlive: NSObject, CLLocationManagerDelegate {
     }
 
     private func emitStatus(_ event: String, appStateOverride: String? = nil) {
+        guard recordsDiagnostics else { return }
         let statusName: String
         switch locationManager.authorizationStatus {
         case .authorizedAlways: statusName = "always"
@@ -307,11 +409,18 @@ public final class BackgroundKeepAlive: NSObject, CLLocationManagerDelegate {
         case .notDetermined: statusName = "not_determined"
         @unknown default: statusName = "unknown"
         }
+        let activityTypeName: String
+        switch locationManager.activityType {
+        case .airborne: activityTypeName = "airborne"
+        case .otherNavigation: activityTypeName = "other_navigation"
+        default: activityTypeName = "other"
+        }
         let appState = appStateOverride ?? (UIApplication.shared.applicationState == .background ? "background" : "foreground")
         onDiagnostic?(event, [
             "auth": statusName,
             "accuracy": locationManager.accuracyAuthorization == .fullAccuracy ? "full" : "reduced",
             "mode": "location_only",
+            "activity_type": activityTypeName,
             "indicator": showsBackgroundIndicator,
             "app_state": appState,
         ])
@@ -412,6 +521,12 @@ public final class BackgroundKeepAlive: NSObject, CLLocationManagerDelegate {
             name: UIApplication.willEnterForegroundNotification,
             object: nil
         )
+        NotificationCenter.default.addObserver(
+            self,
+            selector: #selector(handleDidBecomeActive),
+            name: UIApplication.didBecomeActiveNotification,
+            object: nil
+        )
     }
 
     @objc private func handleDidEnterBackground() {
@@ -424,9 +539,36 @@ public final class BackgroundKeepAlive: NSObject, CLLocationManagerDelegate {
         emitStatus("app_background", appStateOverride: "background")
     }
 
+    private func rebuildBackgroundActivitySessionIfNeededInForeground() {
+        guard needsForegroundActivitySessionRebuild else { return }
+        guard UIApplication.shared.applicationState == .active else { return }
+        let status = locationManager.authorizationStatus
+        guard status == .authorizedAlways || status == .authorizedWhenInUse else {
+            needsForegroundActivitySessionRebuild = false
+            invalidateBackgroundActivitySession()
+            return
+        }
+        guard shouldHoldBackgroundActivitySession else {
+            needsForegroundActivitySessionRebuild = false
+            invalidateBackgroundActivitySession()
+            return
+        }
+        if #available(iOS 17.0, *) {
+            // Overlap replacement (1 -> 2 -> 1) before invalidating the old session so active count never drops to 0.
+            let previous = backgroundActivitySession as? CLBackgroundActivitySession
+            let replacement = CLBackgroundActivitySession()
+            backgroundActivitySession = replacement
+            needsForegroundActivitySessionRebuild = false
+            previous?.invalidate()
+        } else {
+            needsForegroundActivitySessionRebuild = false
+        }
+    }
+
     @objc private func handleWillEnterForeground() {
         guard isActive else { return }
         if locationSubscriptionActive {
+            rebuildBackgroundActivitySessionIfNeededInForeground()
             startBackgroundLocation(forceRestart: false)
             if !keepTransientTaskActive {
                 endBackgroundTask()
@@ -434,6 +576,11 @@ public final class BackgroundKeepAlive: NSObject, CLLocationManagerDelegate {
         }
         emitStatus("app_foreground", appStateOverride: "foreground")
         onForegroundResume?()
+    }
+
+    @objc private func handleDidBecomeActive() {
+        guard isActive, locationSubscriptionActive else { return }
+        rebuildBackgroundActivitySessionIfNeededInForeground()
     }
 
     // MARK: - CLLocationManagerDelegate
@@ -448,12 +595,21 @@ public final class BackgroundKeepAlive: NSObject, CLLocationManagerDelegate {
                 && (newStatus == .authorizedAlways || newStatus == .authorizedWhenInUse)
             self.lastAuthStatus = newStatus
             if newStatus == .denied || newStatus == .restricted {
+                self.accuracyPulseGeneration &+= 1
+                self.locationManager.activityType = .otherNavigation
+                self.locationManager.stopUpdatingLocation()
                 self.isLocationUpdating = false
+                self.lastRefreshToggleAt = 0
                 self.invalidateBackgroundActivitySession()
             } else if recovered {
-                self.refreshAfterLocationToggle()
+                if !self.refreshAfterLocationToggle(force: false) {
+                    self.applyEffectiveActivityType(pulseIfAirborne: newAccuracy == .fullAccuracy)
+                }
             } else if self.locationSubscriptionActive {
                 self.startBackgroundLocation(forceRestart: false)
+                if newStatus != .authorizedAlways && newStatus != .authorizedWhenInUse {
+                    self.applyEffectiveActivityType(pulseIfAirborne: false)
+                }
             }
         }
     }

@@ -1,3 +1,5 @@
+// Ported from binarrii/Reloc (airborne anti-screening / session recovery, commit 33317ce lineage).
+// Original project: Reukix/Reloc (AGPL-3.0); binarrii additions MITNC-1.0 (non-commercial). Attribution retained.
 import AVFoundation
 import AVKit
 import CoreMedia
@@ -16,12 +18,24 @@ final class LocationRefreshPresenter: NSObject, ObservableObject {
 
     /// Called when the PiP guide closes, fails to start, or tears down so view-model refresh flags never stick.
     var onGuideClosed: (() -> Void)?
+    /// Called once when the system PiP window actually starts, so a Settings jump is not fired into a transition.
+    var onPictureInPictureDidStart: (() -> Void)?
 
     private var hostView: SampleBufferHostView?
     private var pipController: AVPictureInPictureController?
     private var possibleObserver: NSKeyValueObservation?
     private var dismissTimer: Timer?
     private var heartbeatTimer: Timer?
+    private var resignObserver: NSObjectProtocol?
+    private var guideWasPositioned = false
+    private var guideDragOrigin: CGPoint = .zero
+    private var userDismissedGuide = false
+    private var closeButton: UIButton?
+    private var transientAudioPlayer: AVAudioPlayer?
+    private var postCloseAudioGraceTimer: Timer?
+    private var isPostCloseAudioGraceActive = false
+
+    private static let cachedSubAudibleWAVData: Data = makeSubAudibleLoopWAVData()
 
     private struct RenderCacheKey: Equatable {
         let outcome: Outcome
@@ -54,14 +68,33 @@ final class LocationRefreshPresenter: NSObject, ObservableObject {
 
     private override init() {
         super.init()
+        resignObserver = NotificationCenter.default.addObserver(
+            forName: UIApplication.willResignActiveNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor in
+                self?.promoteInlineGuideToPictureInPicture()
+            }
+        }
+        NotificationCenter.default.addObserver(
+            self,
+            selector: #selector(handleAudioInterruption(_:)),
+            name: AVAudioSession.interruptionNotification,
+            object: nil
+        )
     }
 
-    func startLocationRefreshGuide(countdownSeconds: Int = 7, isDistant: Bool = false) {
+    @discardableResult
+    func startLocationRefreshGuide(countdownSeconds: Int = 7, isDistant: Bool = false) -> Bool {
         dismissTimer?.invalidate()
         dismissTimer = nil
+        postCloseAudioGraceTimer?.invalidate()
+        postCloseAudioGraceTimer = nil
+        isPostCloseAudioGraceActive = false
         stopHeartbeat()
 
-        let clampedSecs = max(5, min(30, countdownSeconds))
+        let clampedSecs = max(3, min(30, countdownSeconds))
         self.stepIndex = 1
         self.headline = L10n.tr("pip.step1.headline")
         self.subtitle = isDistant
@@ -73,24 +106,38 @@ final class LocationRefreshPresenter: NSObject, ObservableObject {
 
         guard AVPictureInPictureController.isPictureInPictureSupported() else {
             isSupported = false
-            wantsAutoStart = false
-            onGuideClosed?()
-            return
+            cleanupControllerResources(stopActivePiP: false, notifyGuideClosed: false, forceStopTransientAudio: true)
+            return false
         }
         isSupported = true
 
         guard ensureControllerAttached() else {
-            wantsAutoStart = false
-            onGuideClosed?()
-            return
+            cleanupControllerResources(stopActivePiP: false, notifyGuideClosed: false, forceStopTransientAudio: true)
+            return false
         }
-        configureAudioSession()
+        startTransientAudioKeepAlive()
         enqueueCurrentFrame()
         startHeartbeat()
 
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) { [weak self] in
-            self?.tryStartPiPIfDesired()
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.12) { [weak self] in
+            self?.armSystemOverlay()
         }
+        return true
+    }
+
+    /// Starts the system Picture in Picture while Reloc is still foregrounded,
+    /// so the countdown is already floating when Shortcuts opens Location Services.
+    func armSystemOverlay() {
+        guard wantsAutoStart, outcome == .inProgress else { return }
+        guard ensureControllerAttached() else { return }
+        if let hostView, let window = hostView.window ?? Self.activeKeyWindow() {
+            placeGuide(hostView, in: window)
+            guideWasPositioned = true
+            positionCloseButton()
+        }
+        configureAudioSession()
+        enqueueCurrentFrame()
+        promoteInlineGuideToPictureInPicture()
     }
 
     private func startHeartbeat() {
@@ -130,6 +177,10 @@ final class LocationRefreshPresenter: NSObject, ObservableObject {
 
     func finishLocationRefresh(succeeded: Bool, message: String, headline: String? = nil) {
         stopHeartbeat()
+        postCloseAudioGraceTimer?.invalidate()
+        postCloseAudioGraceTimer = nil
+        isPostCloseAudioGraceActive = false
+        stopTransientAudioPlayer()
         self.outcome = succeeded ? .succeeded : .failed
         self.stepIndex = succeeded ? 3 : self.stepIndex
         self.headline = headline ?? (succeeded ? L10n.tr("pip.finish.succeeded.headline") : L10n.tr("pip.finish.cancelled.headline"))
@@ -139,7 +190,7 @@ final class LocationRefreshPresenter: NSObject, ObservableObject {
         enqueueCurrentFrame()
 
         dismissTimer?.invalidate()
-        let dTimer = Timer(timeInterval: succeeded ? 3.5 : 2.5, repeats: false) { [weak self] _ in
+        let dTimer = Timer(timeInterval: succeeded ? 1.0 : 2.5, repeats: false) { [weak self] _ in
             Task { @MainActor in
                 self?.teardown()
             }
@@ -151,7 +202,9 @@ final class LocationRefreshPresenter: NSObject, ObservableObject {
     func togglePiP() {
         guard let pip = pipController else {
             guard ensureControllerAttached() else { return }
-            configureAudioSession()
+            if outcome == .inProgress {
+                startTransientAudioKeepAlive()
+            }
             enqueueCurrentFrame()
             wantsAutoStart = true
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) { [weak self] in
@@ -163,24 +216,71 @@ final class LocationRefreshPresenter: NSObject, ObservableObject {
             wantsAutoStart = false
             pip.stopPictureInPicture()
         } else if pip.isPictureInPicturePossible {
-            configureAudioSession()
+            if outcome == .inProgress {
+                startTransientAudioKeepAlive()
+            }
             pip.startPictureInPicture()
         } else {
-            configureAudioSession()
+            if outcome == .inProgress {
+                startTransientAudioKeepAlive()
+            }
             wantsAutoStart = true
             enqueueCurrentFrame()
         }
     }
 
-    func teardown() {
-        cleanupControllerResources(stopActivePiP: true)
+    /// Extends the transient sub-audible keep-alive window briefly after PiP closes while
+    /// background lock acquisition finishes, then automatically stops audio and releases `AVAudioSession`.
+    func extendPostCloseAudioGrace(seconds: TimeInterval = 15.0) {
+        let clamped = max(1.0, min(30.0, seconds))
+        postCloseAudioGraceTimer?.invalidate()
+        isPostCloseAudioGraceActive = true
+        startTransientAudioKeepAlive()
+        let timer = Timer(timeInterval: clamped, repeats: false) { [weak self] _ in
+            Task { @MainActor in
+                self?.stopTransientAudioKeepAlive()
+            }
+        }
+        RunLoop.main.add(timer, forMode: .common)
+        postCloseAudioGraceTimer = timer
     }
 
-    private func cleanupControllerResources(stopActivePiP: Bool) {
+    /// Immediately stops the transient sub-audible keep-alive player and cancels any post-close grace window.
+    /// Deactivates `AVAudioSession` right away when no PiP card is currently on screen.
+    func stopTransientAudioKeepAlive() {
+        postCloseAudioGraceTimer?.invalidate()
+        postCloseAudioGraceTimer = nil
+        isPostCloseAudioGraceActive = false
+        stopTransientAudioPlayer()
+        if pipController == nil && !isActive && !wantsAutoStart {
+            deactivateAudioSession()
+        }
+    }
+
+    func teardown() {
+        cleanupControllerResources(stopActivePiP: true, notifyGuideClosed: false, forceStopTransientAudio: true)
+    }
+
+    /// Tears down an inactive PiP controller/host view (e.g., if PiP never became active before
+    /// returning to foreground) while preserving normal `onGuideClosed` -> post-close grace ordering.
+    func dismissInactiveGuide() {
+        guard !isActive else { return }
+        cleanupControllerResources(stopActivePiP: false, notifyGuideClosed: true, forceStopTransientAudio: false)
+    }
+
+    private func cleanupControllerResources(
+        stopActivePiP: Bool,
+        notifyGuideClosed: Bool = false,
+        forceStopTransientAudio: Bool = false
+    ) {
         dismissTimer?.invalidate()
         dismissTimer = nil
         stopHeartbeat()
         wantsAutoStart = false
+        guideWasPositioned = false
+        userDismissedGuide = false
+        closeButton?.removeFromSuperview()
+        closeButton = nil
 
         if let pip = pipController {
             pip.delegate = nil
@@ -199,10 +299,108 @@ final class LocationRefreshPresenter: NSObject, ObservableObject {
         cachedFormatDescription = nil
         isActive = false
         isPossible = false
-        deactivateAudioSession()
+
+        if forceStopTransientAudio {
+            postCloseAudioGraceTimer?.invalidate()
+            postCloseAudioGraceTimer = nil
+            isPostCloseAudioGraceActive = false
+        }
+
+        if notifyGuideClosed {
+            onGuideClosed?()
+        }
+
+        if !isPostCloseAudioGraceActive {
+            stopTransientAudioPlayer()
+            deactivateAudioSession()
+        }
     }
 
     // MARK: - Setup & Frame Rendering
+
+    /// Synthesizes a 1-second 8 kHz mono 16-bit PCM WAV containing a ±1 LSB 20 Hz wave (~-90 dBFS).
+    /// Played at `volume = 0.01` (-40 dB) -> ~-130 dBFS (inaudible, mixed with others) strictly while
+    /// the PiP refresh guide or its bounded post-close lock grace window is active.
+    static func makeSubAudibleLoopWAVData() -> Data {
+        let sampleRate: UInt32 = 8_000
+        let channels: UInt16 = 1
+        let bitsPerSample: UInt16 = 16
+        let sampleCount = Int(sampleRate)
+        let bytesPerSample = Int(bitsPerSample / 8)
+        let dataSize = UInt32(sampleCount * Int(channels) * bytesPerSample)
+        let byteRate = sampleRate * UInt32(channels) * UInt32(bytesPerSample)
+        let blockAlign = channels * UInt16(bytesPerSample)
+        let riffChunkSize = 36 + dataSize
+
+        var data = Data(capacity: 44 + Int(dataSize))
+        data.append(contentsOf: [0x52, 0x49, 0x46, 0x46]) // "RIFF"
+        var le32 = riffChunkSize.littleEndian
+        withUnsafeBytes(of: &le32) { data.append(contentsOf: $0) }
+        data.append(contentsOf: [0x57, 0x41, 0x56, 0x45]) // "WAVE"
+        data.append(contentsOf: [0x66, 0x6D, 0x74, 0x20]) // "fmt "
+        le32 = UInt32(16).littleEndian
+        withUnsafeBytes(of: &le32) { data.append(contentsOf: $0) }
+        var le16 = UInt16(1).littleEndian // PCM
+        withUnsafeBytes(of: &le16) { data.append(contentsOf: $0) }
+        le16 = channels.littleEndian
+        withUnsafeBytes(of: &le16) { data.append(contentsOf: $0) }
+        le32 = sampleRate.littleEndian
+        withUnsafeBytes(of: &le32) { data.append(contentsOf: $0) }
+        le32 = byteRate.littleEndian
+        withUnsafeBytes(of: &le32) { data.append(contentsOf: $0) }
+        le16 = blockAlign.littleEndian
+        withUnsafeBytes(of: &le16) { data.append(contentsOf: $0) }
+        le16 = bitsPerSample.littleEndian
+        withUnsafeBytes(of: &le16) { data.append(contentsOf: $0) }
+        data.append(contentsOf: [0x64, 0x61, 0x74, 0x61]) // "data"
+        le32 = dataSize.littleEndian
+        withUnsafeBytes(of: &le32) { data.append(contentsOf: $0) }
+
+        let frequency = 20.0
+        for idx in 0..<sampleCount {
+            let phase = 2.0 * Double.pi * frequency * (Double(idx) + 0.5) / Double(sampleRate)
+            let sample: Int16 = sin(phase) >= 0 ? 1 : -1
+            var leSample = sample.littleEndian
+            withUnsafeBytes(of: &leSample) { data.append(contentsOf: $0) }
+        }
+        return data
+    }
+
+    private func startTransientAudioKeepAlive() {
+        configureAudioSession()
+        if transientAudioPlayer == nil {
+            if let player = try? AVAudioPlayer(data: Self.cachedSubAudibleWAVData, fileTypeHint: AVFileType.wav.rawValue) {
+                player.numberOfLoops = -1
+                player.volume = 0.01
+                player.prepareToPlay()
+                transientAudioPlayer = player
+            }
+        }
+        if transientAudioPlayer?.isPlaying != true {
+            transientAudioPlayer?.play()
+        }
+    }
+
+    private func stopTransientAudioPlayer() {
+        transientAudioPlayer?.stop()
+        transientAudioPlayer = nil
+    }
+
+    @objc nonisolated private func handleAudioInterruption(_ notification: Notification) {
+        guard let info = notification.userInfo,
+              let rawType = info[AVAudioSessionInterruptionTypeKey] as? UInt,
+              let type = AVAudioSession.InterruptionType(rawValue: rawType),
+              type == .ended else {
+            return
+        }
+        Task { @MainActor in
+            guard (self.outcome == .inProgress && (self.isActive || self.wantsAutoStart))
+                || self.isPostCloseAudioGraceActive else {
+                return
+            }
+            self.startTransientAudioKeepAlive()
+        }
+    }
 
     private func configureAudioSession() {
         let session = AVAudioSession.sharedInstance()
@@ -219,18 +417,35 @@ final class LocationRefreshPresenter: NSObject, ObservableObject {
         guard let window = Self.activeKeyWindow() else { return false }
 
         if hostView == nil {
-            let view = SampleBufferHostView(frame: CGRect(x: 16, y: 120, width: 320, height: 112))
+            let view = SampleBufferHostView(frame: .zero)
             view.backgroundColor = .clear
-            view.isUserInteractionEnabled = false
-            view.alpha = 0.02 // Must stay non-zero & attached in window hierarchy for PiP eligibility
+            view.isUserInteractionEnabled = true
+            let pan = UIPanGestureRecognizer(target: self, action: #selector(handleGuidePan(_:)))
+            view.addGestureRecognizer(pan)
             window.addSubview(view)
             hostView = view
+            let close = UIButton(type: .system)
+            close.tintColor = .white
+            close.backgroundColor = UIColor(white: 0.12, alpha: 0.92)
+            close.layer.cornerRadius = 12
+            let symbol = UIImage(systemName: "xmark", withConfiguration: UIImage.SymbolConfiguration(pointSize: 11, weight: .bold))
+            close.setImage(symbol, for: .normal)
+            close.accessibilityLabel = L10n.tr("common.close")
+            close.addTarget(self, action: #selector(closeGuideTapped), for: .touchUpInside)
+            window.addSubview(close)
+            closeButton = close
         } else if hostView?.superview == nil {
             window.addSubview(hostView!)
+        }
+        if let hostView, !guideWasPositioned {
+            placeGuide(hostView, in: window)
+            guideWasPositioned = true
         }
 
         guard let displayLayer = hostView?.displayLayer else { return false }
         displayLayer.videoGravity = .resizeAspect
+        configurePlaybackTimebase(on: displayLayer)
+        positionCloseButton()
 
         if pipController == nil {
             let source = AVPictureInPictureController.ContentSource(
@@ -239,7 +454,7 @@ final class LocationRefreshPresenter: NSObject, ObservableObject {
             )
             let controller = AVPictureInPictureController(contentSource: source)
             controller.delegate = self
-            controller.canStartPictureInPictureAutomaticallyFromInline = true
+            controller.canStartPictureInPictureAutomaticallyFromInline = false
             controller.requiresLinearPlayback = true
             possibleObserver = controller.observe(\.isPictureInPicturePossible, options: [.initial, .new]) { [weak self] ctrl, _ in
                 let possible = ctrl.isPictureInPicturePossible
@@ -256,7 +471,102 @@ final class LocationRefreshPresenter: NSObject, ObservableObject {
         return true
     }
 
+    /// Compact card in the lower area, above the tab bar and away from a page's top controls.
+    /// System PiP uses this rect as its source, then stays on screen over Settings.
+    private func placeGuide(_ view: SampleBufferHostView, in window: UIWindow) {
+        let width: CGFloat = min(210, window.bounds.width * 0.52)
+        let height: CGFloat = width * 9 / 16
+        let bottomLimit = window.bounds.height - (96 + window.safeAreaInsets.bottom) - height
+        view.frame = CGRect(
+            x: (window.bounds.width - width) / 2,
+            y: bottomLimit,
+            width: width,
+            height: height
+        )
+        view.layer.cornerRadius = 18
+        view.clipsToBounds = true
+        view.alpha = 1
+        view.isUserInteractionEnabled = true
+    }
+
+    /// Keeps the in-app card after Picture in Picture stops and the lock is still unconfirmed.
+    func restoreInlineGuideIfNeeded() {
+        guard wantsAutoStart, outcome == .inProgress else { return }
+        guard let window = Self.activeKeyWindow() else { return }
+        if hostView == nil {
+            guideWasPositioned = false
+        }
+        _ = ensureControllerAttached()
+        if let hostView {
+            if hostView.superview == nil {
+                window.addSubview(hostView)
+            }
+            hostView.alpha = 1
+            if !guideWasPositioned {
+                placeGuide(hostView, in: window)
+                guideWasPositioned = true
+            }
+        }
+        if heartbeatTimer == nil {
+            startHeartbeat()
+        }
+        enqueueCurrentFrame()
+    }
+
+    @objc private func handleGuidePan(_ pan: UIPanGestureRecognizer) {
+        guard let view = hostView, let window = view.window else { return }
+        if pan.state == .began {
+            guideDragOrigin = view.frame.origin
+        }
+        let translation = pan.translation(in: window)
+        var frame = view.frame
+        frame.origin.x = guideDragOrigin.x + translation.x
+        frame.origin.y = guideDragOrigin.y + translation.y
+        let top = window.safeAreaInsets.top + 4
+        let bottomLimit = window.bounds.height - (96 + window.safeAreaInsets.bottom) - frame.height
+        frame.origin.x = min(max(8, frame.origin.x), window.bounds.width - frame.width - 8)
+        frame.origin.y = min(max(top, frame.origin.y), max(top, bottomLimit))
+        view.frame = frame
+        guideWasPositioned = true
+        positionCloseButton()
+    }
+
+    /// Dismisses the countdown card only. The location session keeps running.
+    @objc private func closeGuideTapped() {
+        userDismissedGuide = true
+        wantsAutoStart = false
+        let notify = onGuideClosed
+        teardown()
+        notify?()
+    }
+
+    private func positionCloseButton() {
+        guard let close = closeButton, let host = hostView else { return }
+        let size: CGFloat = 24
+        close.frame = CGRect(x: host.frame.maxX - size - 6, y: host.frame.minY + 6, width: size, height: size)
+        close.isHidden = false
+    }
+
+    private func configurePlaybackTimebase(on layer: AVSampleBufferDisplayLayer) {
+        guard layer.controlTimebase == nil else { return }
+        var timebase: CMTimebase?
+        CMTimebaseCreateWithSourceClock(
+            allocator: kCFAllocatorDefault,
+            sourceClock: CMClockGetHostTimeClock(),
+            timebaseOut: &timebase
+        )
+        guard let timebase else { return }
+        layer.controlTimebase = timebase
+        CMTimebaseSetTime(timebase, time: .zero)
+        CMTimebaseSetRate(timebase, rate: 1)
+    }
+
     private func tryStartPiPIfDesired() {
+        guard wantsAutoStart, UIApplication.shared.applicationState != .active else { return }
+        promoteInlineGuideToPictureInPicture()
+    }
+
+    private func promoteInlineGuideToPictureInPicture() {
         guard wantsAutoStart, let pip = pipController else { return }
         if !pip.isPictureInPictureActive && pip.isPictureInPicturePossible {
             pip.startPictureInPicture()
@@ -305,26 +615,12 @@ final class LocationRefreshPresenter: NSObject, ObservableObject {
 
     private func renderSampleBuffer() -> CMSampleBuffer? {
         let width = 640
-        let height = 224
-
-        let renderKey = RenderCacheKey(
-            outcome: outcome,
-            stepIndex: stepIndex,
-            headline: headline,
-            subtitle: subtitle,
-            countdownSeconds: countdownSeconds,
-            languageCode: L10n.resolvedLanguageCode
-        )
+        let height = 360
 
         let pb: CVPixelBuffer
         let format: CMVideoFormatDescription
 
-        if renderKey == cachedRenderKey,
-           let existingPB = cachedPixelBuffer,
-           let existingFormat = cachedFormatDescription {
-            pb = existingPB
-            format = existingFormat
-        } else {
+        do {
             var pixelBuffer: CVPixelBuffer?
             let status: CVReturn
             if let pool = ensurePixelBufferPool(width: width, height: height) {
@@ -381,9 +677,6 @@ final class LocationRefreshPresenter: NSObject, ObservableObject {
                 formatDescriptionOut: &formatDesc
             ) == noErr, let newFormat = formatDesc else { return nil }
 
-            cachedRenderKey = renderKey
-            cachedPixelBuffer = newPB
-            cachedFormatDescription = newFormat
             pb = newPB
             format = newFormat
         }
@@ -411,6 +704,11 @@ final class LocationRefreshPresenter: NSObject, ObservableObject {
     }
 
     private func drawCard(in rect: CGRect) {
+        let sx = rect.width / 360
+        let sy = rect.height / 200
+        func px(_ x: CGFloat) -> CGFloat { x * sx }
+        func py(_ y: CGFloat) -> CGFloat { y * sy }
+        func font(_ size: CGFloat) -> UIFont { .systemFont(ofSize: size * min(sx, sy), weight: .semibold) }
         // Dark sleek surface gradient
         let bgColors: [CGColor]
         switch outcome {
@@ -447,13 +745,13 @@ final class LocationRefreshPresenter: NSObject, ObservableObject {
             accentColor = UIColor(red: 0.96, green: 0.34, blue: 0.34, alpha: 1)
         }
         accentColor.setFill()
-        UIRectFill(CGRect(x: 0, y: 0, width: rect.width, height: 6))
+        UIRectFill(CGRect(x: 0, y: 0, width: rect.width, height: py(5)))
 
         let isRTL = L10n.isRTL
         let writingDirection: NSWritingDirection = isRTL ? .rightToLeft : .leftToRight
 
         // Header badge
-        let dotRect = CGRect(x: isRTL ? rect.width - 36 : 24, y: 26, width: 12, height: 12)
+        let dotRect = CGRect(x: isRTL ? rect.width - px(28) : px(14), y: py(16), width: px(8), height: px(8))
         UIBezierPath(ovalIn: dotRect).fill()
 
         let headerPara = NSMutableParagraphStyle()
@@ -463,9 +761,9 @@ final class LocationRefreshPresenter: NSObject, ObservableObject {
 
         let headerText = L10n.tr("pip.header") as NSString
         headerText.draw(
-            in: CGRect(x: isRTL ? 24 : 46, y: 20, width: rect.width - 70, height: 32),
+            in: CGRect(x: isRTL ? px(12) : px(28), y: py(12), width: rect.width - px(40), height: py(22)),
             withAttributes: [
-                .font: UIFont.systemFont(ofSize: 21, weight: .semibold),
+                .font: font(13),
                 .foregroundColor: UIColor.white.withAlphaComponent(0.88),
                 .paragraphStyle: headerPara,
             ]
@@ -478,9 +776,9 @@ final class LocationRefreshPresenter: NSObject, ObservableObject {
             badgePara.alignment = isRTL ? .left : .right
             badgePara.baseWritingDirection = writingDirection
             statusBadge.draw(
-                in: CGRect(x: 24, y: 22, width: rect.width - 48, height: 30),
+                in: CGRect(x: px(12), y: py(12), width: rect.width - px(24), height: py(22)),
                 withAttributes: [
-                    .font: UIFont.monospacedDigitSystemFont(ofSize: 19, weight: .semibold),
+                    .font: UIFont.monospacedDigitSystemFont(ofSize: 12 * min(sx, sy), weight: .semibold),
                     .foregroundColor: accentColor,
                     .paragraphStyle: badgePara,
                 ]
@@ -489,7 +787,7 @@ final class LocationRefreshPresenter: NSObject, ObservableObject {
 
         // Subtle divider
         UIColor.white.withAlphaComponent(0.12).setFill()
-        UIRectFill(CGRect(x: 24, y: 58, width: rect.width - 48, height: 1.5))
+        UIRectFill(CGRect(x: px(12), y: py(40), width: rect.width - px(24), height: max(1, py(1))))
 
         if let secs = countdownSeconds {
             let text = (secs > 0 ? L10n.format("pip.countdown.seconds", secs) : L10n.tr("pip.countdown.now")) as NSString
@@ -497,14 +795,14 @@ final class LocationRefreshPresenter: NSObject, ObservableObject {
             bigPara.alignment = .center
             bigPara.baseWritingDirection = writingDirection
             let bigAttrs: [NSAttributedString.Key: Any] = [
-                .font: UIFont.monospacedDigitSystemFont(ofSize: secs > 0 ? 68 : 44, weight: .bold),
+                .font: UIFont.monospacedDigitSystemFont(ofSize: (secs > 0 ? 42 : 28) * min(sx, sy), weight: .bold),
                 .foregroundColor: secs > 0
                     ? UIColor(red: 1.0, green: 0.80, blue: 0.28, alpha: 1)
                     : UIColor(red: 0.16, green: 0.86, blue: 0.56, alpha: 1),
                 .paragraphStyle: bigPara,
             ]
             text.draw(
-                in: CGRect(x: 24, y: secs > 0 ? 70 : 84, width: rect.width - 48, height: secs > 0 ? 86 : 64),
+                in: CGRect(x: px(12), y: py(secs > 0 ? 48 : 58), width: rect.width - px(24), height: py(secs > 0 ? 70 : 52)),
                 withAttributes: bigAttrs
             )
 
@@ -514,12 +812,12 @@ final class LocationRefreshPresenter: NSObject, ObservableObject {
             hintPara.lineBreakMode = .byWordWrapping
             hintPara.baseWritingDirection = writingDirection
             let hintAttrs: [NSAttributedString.Key: Any] = [
-                .font: UIFont.systemFont(ofSize: 20, weight: .medium),
+                .font: UIFont.systemFont(ofSize: 12 * min(sx, sy), weight: .medium),
                 .foregroundColor: UIColor.white.withAlphaComponent(0.82),
                 .paragraphStyle: hintPara,
             ]
             hint.draw(
-                in: CGRect(x: 24, y: 158, width: rect.width - 48, height: 54),
+                in: CGRect(x: px(12), y: py(122), width: rect.width - px(24), height: py(64)),
                 withAttributes: hintAttrs
             )
         } else {
@@ -529,9 +827,9 @@ final class LocationRefreshPresenter: NSObject, ObservableObject {
             paragraph.baseWritingDirection = writingDirection
 
             (headline as NSString).draw(
-                in: CGRect(x: 24, y: 74, width: rect.width - 48, height: 46),
+                in: CGRect(x: px(12), y: py(50), width: rect.width - px(24), height: py(40)),
                 withAttributes: [
-                    .font: UIFont.systemFont(ofSize: 30, weight: .bold),
+                    .font: UIFont.systemFont(ofSize: 16 * min(sx, sy), weight: .bold),
                     .foregroundColor: UIColor.white,
                     .paragraphStyle: paragraph,
                 ]
@@ -542,9 +840,9 @@ final class LocationRefreshPresenter: NSObject, ObservableObject {
             subPara.alignment = isRTL ? .right : .left
             subPara.baseWritingDirection = writingDirection
             (subtitle as NSString).draw(
-                in: CGRect(x: 24, y: 124, width: rect.width - 48, height: 84),
+                in: CGRect(x: px(12), y: py(94), width: rect.width - px(24), height: py(90)),
                 withAttributes: [
-                    .font: UIFont.systemFont(ofSize: 22, weight: .medium),
+                    .font: UIFont.systemFont(ofSize: 12 * min(sx, sy), weight: .medium),
                     .foregroundColor: UIColor.white.withAlphaComponent(0.76),
                     .paragraphStyle: subPara,
                 ]
@@ -569,12 +867,20 @@ extension LocationRefreshPresenter: AVPictureInPictureControllerDelegate {
         Task { @MainActor in
             guard pictureInPictureController === self.pipController else { return }
             self.isActive = true
+            let callback = self.onPictureInPictureDidStart
+            self.onPictureInPictureDidStart = nil
+            callback?()
         }
     }
 
     nonisolated func pictureInPictureControllerDidStopPictureInPicture(_ pictureInPictureController: AVPictureInPictureController) {
         Task { @MainActor in
             guard pictureInPictureController === self.pipController else { return }
+            self.isActive = false
+            if !self.userDismissedGuide && self.outcome == .inProgress && self.wantsAutoStart {
+                self.restoreInlineGuideIfNeeded()
+                return
+            }
             self.cleanupControllerResources(stopActivePiP: false)
             self.onGuideClosed?()
         }
@@ -583,6 +889,11 @@ extension LocationRefreshPresenter: AVPictureInPictureControllerDelegate {
     nonisolated func pictureInPictureController(_ pictureInPictureController: AVPictureInPictureController, failedToStartPictureInPictureWithError error: Error) {
         Task { @MainActor in
             guard pictureInPictureController === self.pipController else { return }
+            self.isActive = false
+            if self.outcome == .inProgress && self.wantsAutoStart {
+                self.restoreInlineGuideIfNeeded()
+                return
+            }
             self.cleanupControllerResources(stopActivePiP: false)
             self.onGuideClosed?()
         }
