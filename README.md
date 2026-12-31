@@ -118,7 +118,7 @@
 
 ### 远距离（超过 15 km）
 
-iOS `CLNmeaScreener` 会用附近 Wi-Fi 与基站核对外部 NMEA。超过约 15 km 时，请到 **设置 → 无线局域网** 彻底关闭 Wi-Fi（控制中心关闭只会断开当前网络）。室内同时开启飞行模式并确认设置里 Wi-Fi 仍关闭，通常最稳。若必须联网，代理规则只需拒绝 `gs-loc.apple.com` 与 `gs-loc-cn.apple.com`。
+iOS `CLNmeaScreener` 会用附近 Wi-Fi 与基站核对外部 NMEA。超过约 15 km 时，请到 **设置 → 无线局域网** 彻底关闭 Wi-Fi（控制中心关闭只会断开当前网络）。室内同时开启飞行模式并确认设置里 Wi-Fi 仍关闭，通常最稳。若必须联网，代理规则只需拒绝 `gs-loc.apple.com`、`gs-loc-cn.apple.com`、`cl2.apple.com` 与 `cl2-cn.apple.com`。
 
 ---
 
@@ -137,6 +137,8 @@ iOS `CLNmeaScreener` 会用附近 Wi-Fi 与基站核对外部 NMEA。超过约 1
 [Rule]
 DOMAIN,gs-loc.apple.com,REJECT
 DOMAIN,gs-loc-cn.apple.com,REJECT
+DOMAIN-SUFFIX,cl2.apple.com,REJECT
+DOMAIN-SUFFIX,cl2-cn.apple.com,REJECT
 ```
 
 **Clash / Stash / Mihomo**
@@ -145,6 +147,8 @@ DOMAIN,gs-loc-cn.apple.com,REJECT
 rules:
   - DOMAIN,gs-loc.apple.com,REJECT
   - DOMAIN,gs-loc-cn.apple.com,REJECT
+  - DOMAIN-SUFFIX,cl2.apple.com,REJECT
+  - DOMAIN-SUFFIX,cl2-cn.apple.com,REJECT
 ```
 
 **Quantumult X**
@@ -153,6 +157,8 @@ rules:
 [filter_local]
 host, gs-loc.apple.com, reject
 host, gs-loc-cn.apple.com, reject
+host-suffix, cl2.apple.com, reject
+host-suffix, cl2-cn.apple.com, reject
 ```
 
 SideStore 安装或刷新期间请关闭 Shadowrocket。之后仅在确实使用上述 `gs-loc` 规则、且当前不需要 LocalDevVPN 时再打开。

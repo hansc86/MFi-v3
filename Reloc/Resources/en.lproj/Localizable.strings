@@ -431,7 +431,7 @@
 "proxy_rules.copy" = "Copy Rules";
 "proxy_rules.copied" = "Copied to Clipboard";
 "proxy_rules.export_file" = "Export Module / Plugin File";
-"proxy_rules.warning.footer" = "Only blocks gs-loc.apple.com and gs-loc-cn.apple.com. Do NOT blanket-block ls.apple.com, or Apple Maps tiles, search, and road routing will stop working.";
+"proxy_rules.warning.footer" = "Only blocks gs-loc.apple.com, gs-loc-cn.apple.com, cl2.apple.com and cl2-cn.apple.com. Do NOT blanket-block ls.apple.com, or Apple Maps tiles, search, and road routing will stop working.";
 
 /* Places Search, Grouping & Full Editor */
 "places.search.placeholder" = "Search saved places or groups";
@@ -518,7 +518,7 @@
 "longjump.step.airplane" = "Most reliable: turn Airplane Mode on, then confirm Wi-Fi is still off under Settings → Wi-Fi.";
 "longjump.step.gnss" = "Stay indoors, away from windows. The phone's own satellites can override a far accessory fix outdoors.";
 "longjump.step.refresh" = "If the pin snaps back, use Reloc's Location Services refresh and leave services off until the countdown ends.";
-"longjump.step.proxy" = "To stay online, reject only gs-loc.apple.com and gs-loc-cn.apple.com in your proxy. Do not block all of ls.apple.com.";
+"longjump.step.proxy" = "To stay online, reject only gs-loc.apple.com, gs-loc-cn.apple.com, cl2.apple.com and cl2-cn.apple.com in your proxy. Do not block all of ls.apple.com.";
 "longjump.action.proceed" = "Wi-Fi Is Off — Continue";
 "longjump.action.anyway" = "Continue Anyway";
 "longjump.action.refresh" = "Wi-Fi Is Off — Refresh Location";

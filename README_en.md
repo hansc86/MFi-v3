@@ -118,7 +118,7 @@ Handshake and ACK logs only mean packets reached the virtual accessory. Trust th
 
 ### Long distance (more than 15 km)
 
-iOS `CLNmeaScreener` compares accessory NMEA with nearby Wi-Fi and cell data. Beyond about 15 km, leave Wi-Fi fully off in **Settings → Wi-Fi** (Control Center only disconnects the current network). Airplane Mode plus Wi-Fi off in Settings is the most stable indoor setup. Optional proxy rules can reject only `gs-loc.apple.com` and `gs-loc-cn.apple.com` if you need to stay online.
+iOS `CLNmeaScreener` compares accessory NMEA with nearby Wi-Fi and cell data. Beyond about 15 km, leave Wi-Fi fully off in **Settings → Wi-Fi** (Control Center only disconnects the current network). Airplane Mode plus Wi-Fi off in Settings is the most stable indoor setup. Optional proxy rules can reject only `gs-loc.apple.com`, `gs-loc-cn.apple.com`, `cl2.apple.com` and `cl2-cn.apple.com` if you need to stay online.
 
 ---
 
@@ -137,6 +137,8 @@ In Reloc: **Settings → Anti-Snapback Proxy Rules**. Formats include Surge, Sha
 [Rule]
 DOMAIN,gs-loc.apple.com,REJECT
 DOMAIN,gs-loc-cn.apple.com,REJECT
+DOMAIN-SUFFIX,cl2.apple.com,REJECT
+DOMAIN-SUFFIX,cl2-cn.apple.com,REJECT
 ```
 
 **Clash / Stash / Mihomo**
@@ -145,6 +147,8 @@ DOMAIN,gs-loc-cn.apple.com,REJECT
 rules:
   - DOMAIN,gs-loc.apple.com,REJECT
   - DOMAIN,gs-loc-cn.apple.com,REJECT
+  - DOMAIN-SUFFIX,cl2.apple.com,REJECT
+  - DOMAIN-SUFFIX,cl2-cn.apple.com,REJECT
 ```
 
 **Quantumult X**
@@ -153,6 +157,8 @@ rules:
 [filter_local]
 host, gs-loc.apple.com, reject
 host, gs-loc-cn.apple.com, reject
+host-suffix, cl2.apple.com, reject
+host-suffix, cl2-cn.apple.com, reject
 ```
 
 Turn Shadowrocket **off** while SideStore is installing or refreshing. Turn it back on later only if you actually use those `gs-loc` rules, and only when LocalDevVPN is not needed.

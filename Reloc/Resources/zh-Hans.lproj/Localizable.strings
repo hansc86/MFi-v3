@@ -431,7 +431,7 @@
 "proxy_rules.copy" = "一键复制规则";
 "proxy_rules.copied" = "已复制到剪贴板";
 "proxy_rules.export_file" = "导出模块 / 插件文件";
-"proxy_rules.warning.footer" = "仅屏蔽 gs-loc.apple.com 与 gs-loc-cn.apple.com。请勿整段屏蔽 ls.apple.com，否则会导致 Apple 地图底图、地点搜索与道路规划失效。";
+"proxy_rules.warning.footer" = "仅屏蔽 gs-loc.apple.com、gs-loc-cn.apple.com、cl2.apple.com 与 cl2-cn.apple.com。请勿整段屏蔽 ls.apple.com，否则会导致 Apple 地图底图、地点搜索与道路规划失效。";
 
 /* 收藏搜索、分组与完整编辑 */
 "places.search.placeholder" = "搜索收藏或分组";
@@ -518,7 +518,7 @@
 "longjump.step.airplane" = "最稳做法：打开飞行模式，然后确认「设置 → 无线局域网」里的 Wi-Fi 仍然是关闭的。";
 "longjump.step.gnss" = "尽量待在室内、远离窗户。户外时手机自己的卫星定位会和外设的远距离坐标冲突。";
 "longjump.step.refresh" = "如果坐标弹回，用 Reloc 的「刷新定位服务」，并在倒计时结束前保持定位服务关闭。";
-"longjump.step.proxy" = "若必须联网，可在代理里只拒绝 gs-loc.apple.com 和 gs-loc-cn.apple.com。不要拦截整个 ls.apple.com。";
+"longjump.step.proxy" = "若必须联网，可在代理里只拒绝 gs-loc.apple.com、gs-loc-cn.apple.com、cl2.apple.com 和 cl2-cn.apple.com。不要拦截整个 ls.apple.com。";
 "longjump.action.proceed" = "已关闭 Wi-Fi，继续";
 "longjump.action.anyway" = "仍然继续";
 "longjump.action.refresh" = "已关闭 Wi-Fi，刷新定位";

@@ -142,7 +142,7 @@ public enum ProxyRuleFormat: String, CaseIterable, Identifiable, Sendable {
         }
     }
 
-    /// Generates safe anti-snapback rules blocking only `gs-loc.apple.com` and `gs-loc-cn.apple.com`
+    /// Generates safe anti-snapback rules blocking `gs-loc.apple.com`, `gs-loc-cn.apple.com`, `cl2.apple.com` and `cl2-cn.apple.com`
     /// while preserving `ls.apple.com` so MapKit, search, and road routing remain intact.
     public var content: String {
         switch self {
@@ -154,6 +154,8 @@ public enum ProxyRuleFormat: String, CaseIterable, Identifiable, Sendable {
             [Rule]
             DOMAIN,gs-loc.apple.com,REJECT
             DOMAIN,gs-loc-cn.apple.com,REJECT
+            DOMAIN-SUFFIX,cl2.apple.com,REJECT
+            DOMAIN-SUFFIX,cl2-cn.apple.com,REJECT
             """
         case .loon:
             return """
@@ -163,6 +165,8 @@ public enum ProxyRuleFormat: String, CaseIterable, Identifiable, Sendable {
             [Rule]
             DOMAIN,gs-loc.apple.com,REJECT
             DOMAIN,gs-loc-cn.apple.com,REJECT
+            DOMAIN-SUFFIX,cl2.apple.com,REJECT
+            DOMAIN-SUFFIX,cl2-cn.apple.com,REJECT
             """
         case .clash:
             return """
@@ -170,10 +174,14 @@ public enum ProxyRuleFormat: String, CaseIterable, Identifiable, Sendable {
             # Clash / Stash / Mihomo:
             - DOMAIN,gs-loc.apple.com,REJECT
             - DOMAIN,gs-loc-cn.apple.com,REJECT
+            - DOMAIN-SUFFIX,cl2.apple.com,REJECT
+            - DOMAIN-SUFFIX,cl2-cn.apple.com,REJECT
 
             # Quantumult X:
             host, gs-loc.apple.com, reject
             host, gs-loc-cn.apple.com, reject
+            host-suffix, cl2.apple.com, reject
+            host-suffix, cl2-cn.apple.com, reject
             """
         }
     }
